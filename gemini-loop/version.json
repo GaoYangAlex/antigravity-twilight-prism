@@ -1,0 +1,19 @@
+{
+  "version": "11.06-twilight-prism.1",
+  "customFork": true,
+  "upstreamRepo": "hillarybeasley8876-dot/antigravity-hakimi-theme",
+  "repo": "GaoYangAlex/antigravity-twilight-prism",
+  "branch": "main",
+  "zipUrl": "https://github.com/GaoYangAlex/antigravity-twilight-prism/archive/refs/heads/main.zip",
+  "releaseZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.06/antigravity-hakimi-theme-v11.06.zip",
+  "codeZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.06/antigravity-hakimi-code-v11.06.zip",
+  "pack106ZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.06/antigravity-hakimi-106-pack.zip",
+  "updatedAt": "2026-12-18T01:20:00+09:00",
+  "notes": {
+    "zh-CN": "暮蓝棱镜 · Twilight Prism（GaoYangAlex/antigravity-twilight-prism，基于 hillarybeasley8876-dot/antigravity-hakimi-theme v11.06）：1) 暮蓝东京阳台夜景 2K 壁纸与 14s 轻量平滑循环 bg.mp4（保留 bg-balcony-classic.jpg）；2) 克制柔和的第四档玻璃材质「暮蓝夜窗 (balcony)」与两款 Lv.1 免费随动桌宠配饰「暮窗圆镜」「暮蓝星贝雷」；3) 全新 clean-room「棱镜光学动效 (prismOptics)」套件：光标棱镜微光环绕边光、AI 状态感知边框光丝、Cut-Crystal 星空滑块、零 DOM 重排 CSS.highlights 5 阶墨韵渐显、二阶阻尼平滑游标、长代码块手动折叠与 Alt+↑/↓ 对话轮次跳转。",
+    "zh-TW": "暮藍稜鏡 · Twilight Prism（GaoYangAlex/antigravity-twilight-prism，基於 hillarybeasley8876-dot/antigravity-hakimi-theme v11.06）：1) 暮藍東京陽台夜景 2K 桌布與 14s 輕量平滑循環 bg.mp4（保留 bg-balcony-classic.jpg）；2) 剋制柔和的第四檔玻璃質感「暮藍夜窗 (balcony)」與兩款 Lv.1 免費隨動桌寵配飾「暮窗圓鏡」「暮藍星貝雷」；3) 全新 clean-room「稜鏡光學動效 (prismOptics)」套件：游標稜鏡邊光、AI 狀態感知邊框光絲、Cut-Crystal 星空滑桿、零 DOM 重排 CSS.highlights 5 階墨韻漸顯、二階阻尼平滑游標、長程式碼區塊手動摺疊與 Alt+↑/↓ 對話輪次跳轉。",
+    "en": "Twilight Prism (GaoYangAlex/antigravity-twilight-prism, MIT fork of hillarybeasley8876-dot/antigravity-hakimi-theme v11.06): 1) GPT Image dusk Tokyo balcony 2K wallpaper & lightweight 14s bg.mp4 loop (preserving bg-balcony-classic.jpg); 2) Calm 'balcony' frosted glass preset & two free Lv.1 Live2D-tracked pet accessories ('Observatory Frames' & 'Dusk Velvet Beret'); 3) Clean-room Twilight Prism Optical Suite (prismOptics toggle): cursor-reactive prism rim, semantic horizon work-state filament, cut-crystal effort bar, zero-reflow CSS.highlights 5-step ink stream reveal, damped-spring smooth caret, >=32-line code folding & Alt+Up/Down turn navigation.",
+    "ja": "暮藍の稜鏡 · Twilight Prism（GaoYangAlex/antigravity-twilight-prism / MIT）：1) GPT Image 黄昏東京バルコニー 2K 壁紙と軽量 14 秒 bg.mp4 ループ（bg-balcony-classic.jpg 同梱）；2) 落ち着いた第4プリセット「夜窓 (balcony)」＆無料 Lv.1 追従アクセ 2 種；3) クリーンルーム実装の「プリズム光学演出 (prismOptics)」：カーソル追従プリズムエッジ光・状態連動ボーダー光糸・カットクリスタル負荷バー・CSS.highlights 5段階インク滲み・ばねダンピング平滑キャレット・長大コード手動折畳＆Alt+↑/↓ターン移動。",
+    "ko": "노을 프리즘 · Twilight Prism (GaoYangAlex/antigravity-twilight-prism, MIT): 1) GPT Image 도쿄 노을 발코니 2K 배경과 2.1MB 14초 루프 bg.mp4 (bg-balcony-classic.jpg 포함); 2) 차분한 'balcony' 유리 프리셋 및 무료 Lv.1 펫 액세서리 2종; 3) 클린룸 '프리즘 광학 효과 (prismOptics)' 스위트: 커서 반응형 프리즘 테두리광, 작업 상태 연동 라인, 컷 크리스탈 강도 슬라이더, CSS.highlights 5단계 잉크 스트리밍, 스프링 스무스 커서, 32줄 이상 코드 접기 및 Alt+↑/↓ 턴 이동."
+  }
+}
