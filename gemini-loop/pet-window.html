@@ -2345,6 +2345,8 @@
       textureEnabled: true,
       specularGlow: true,
       prismOptics: true,
+      ambientFx: true,
+      midnightMode: false,
       petVisible: true,
       boundToAgy: false,
       autoAttachTheme: true,
@@ -2443,6 +2445,8 @@
       document.documentElement.dataset.ghTexture = p?.textureEnabled !== false ? "1" : "0";
       document.documentElement.dataset.ghSpecular = p?.specularGlow !== false ? "1" : "0";
       document.documentElement.dataset.ghPrism = p?.prismOptics !== false ? "1" : "0";
+      document.documentElement.dataset.ghAmbient = p?.ambientFx !== false ? "1" : "0";
+      document.documentElement.dataset.ghMidnight = p?.midnightMode ? "1" : "0";
       document.documentElement.dataset.ghPetShadow = p?.petShadow !== false ? "1" : "0";
     }
     applyMaterialAttrs(prefs);
@@ -8061,6 +8065,8 @@
           <div class="qp-row"><span>${tt("wp.textureLabel")}</span>${switchHtml('data-mat="textureEnabled"', prefs.textureEnabled !== false)}</div>
           <div class="qp-row"><span>${tt("wp.specularLabel")}</span>${switchHtml('data-mat="specularGlow"', prefs.specularGlow !== false)}</div>
           <div class="qp-row"><span>${tt("wp.prismLabel")}</span>${switchHtml('data-mat="prismOptics"', prefs.prismOptics !== false)}</div>
+          <div class="qp-row"><span>${tt("wp.ambientLabel")}</span>${switchHtml('data-mat="ambientFx"', prefs.ambientFx !== false)}</div>
+          <div class="qp-row"><span>${tt("wp.midnightLabel")}</span>${switchHtml('data-mat="midnightMode"', Boolean(prefs.midnightMode))}</div>
           <div class="qp-row">
             <span>${tt("wp.modeLabel")}</span>
             <div class="qp-seg">
@@ -8405,8 +8411,12 @@
             ? (val ? "toast.texOn" : "toast.texOff")
             : key === "prismOptics"
               ? (val ? "toast.prismOn" : "toast.prismOff")
-              : (val ? "toast.specOn" : "toast.specOff");
-          showBubble(tt(toastKey), "", 1800);
+              : key === "ambientFx"
+                ? (val ? "toast.ambientOn" : "toast.ambientOff")
+                : key === "midnightMode"
+                  ? (val ? "toast.midnightOn" : "toast.midnightOff")
+                  : (val ? "toast.specOn" : "toast.specOff");
+          showBubble(tt(toastKey), "", key === "midnightMode" ? 2800 : 1800);
         });
       });
       qpBody.querySelectorAll("[data-wpmode]").forEach((btn) => {
@@ -8428,9 +8438,20 @@
         btn.addEventListener("click", () => {
           const dimVal = Number(btn.dataset.wpdim);
           prefs.bgDim = dimVal;
-          fetch(`${BASE}/api/wallpaper`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bgDim: dimVal }) }).catch(() => {});
-          showBubble(tt("toast.dimToast", { label: tt("wp.dims." + dimVal) || Math.round(dimVal * 100) + "%" }), "", 1600);
-          renderQuickPanel();
+          fetch(`${BASE}/api/wallpaper`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bgDim: dimVal }) })
+            .then((r) => r.json())
+            .then((d) => {
+              if (d?.midnightToggled) {
+                prefs.midnightMode = Boolean(d.midnightMode);
+                applyMaterialAttrs(prefs);
+                if (!d.midnightMode) showBubble(tt("toast.midnightOff"), "", 2400);
+                renderQuickPanel();
+                return;
+              }
+              showBubble(tt("toast.dimToast", { label: tt("wp.dims." + dimVal) || Math.round(dimVal * 100) + "%" }), "", 1600);
+              renderQuickPanel();
+            })
+            .catch(() => {});
         });
       });
       qpBody.querySelectorAll("[data-wpblur]").forEach((btn) => {
@@ -9859,14 +9880,15 @@
       else konamiIdx = 0;
     });
 
-    // Brightness cycle + 5-rapid-click Midnight Easter Egg
-    let dimClicks = 0, dimClickAt = 0;
+    // Brightness cycle + universal server-driven 5-rapid-click Midnight Companion trigger
     function cycleBrightnessWithFeedback() {
-      const now = Date.now();
-      dimClicks = now - dimClickAt < 1400 ? dimClicks + 1 : 1;
-      dimClickAt = now;
-      if (dimClicks >= 5) { dimClicks = 0; triggerEasterEgg("midnight"); return; }
       fetch(`${BASE}/api/bg-dim`, { method: "POST" }).then((r) => r.json()).then((d) => {
+        if (d?.midnightToggled) {
+          prefs.midnightMode = Boolean(d.midnightMode);
+          applyMaterialAttrs(prefs);
+          if (!d.midnightMode) showBubble(tt("toast.midnightOff"), "", 2400);
+          return;
+        }
         const v = Number(d?.bgDim);
         if (v) showBubble(tt("toast.dimToast", { label: `${tt("wp.dims." + v) || ""} (${Math.round(v * 100)}%)` }), "", 1800);
       }).catch(() => {});

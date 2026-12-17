@@ -495,6 +495,8 @@ function loadPrefs() {
     textureEnabled: true,
     specularGlow: true,
     prismOptics: true,
+    ambientFx: true,
+    midnightMode: false,
     petVisible: true,
     boundToAgy: false,
     autoAttachTheme: true,
@@ -551,6 +553,8 @@ function loadPrefs() {
       if (typeof j?.textureEnabled === "boolean") defaults.textureEnabled = j.textureEnabled;
       if (typeof j?.specularGlow === "boolean") defaults.specularGlow = j.specularGlow;
       if (typeof j?.prismOptics === "boolean") defaults.prismOptics = j.prismOptics;
+      if (typeof j?.ambientFx === "boolean") defaults.ambientFx = j.ambientFx;
+      if (typeof j?.midnightMode === "boolean") defaults.midnightMode = j.midnightMode;
       if (typeof j?.petVisible === "boolean") defaults.petVisible = j.petVisible;
       if (typeof j?.boundToAgy === "boolean") defaults.boundToAgy = j.boundToAgy;
       if (typeof j?.autoAttachTheme === "boolean") defaults.autoAttachTheme = j.autoAttachTheme;
@@ -948,6 +952,8 @@ function buildBugDiagnosticBundle(opts = {}) {
       textureEnabled: Boolean(currentPrefs.textureEnabled),
       specularGlow: Boolean(currentPrefs.specularGlow),
       prismOptics: Boolean(currentPrefs.prismOptics !== false),
+      ambientFx: Boolean(currentPrefs.ambientFx !== false),
+      midnightMode: Boolean(currentPrefs.midnightMode),
       customWallpaper: Boolean(currentPrefs.customWallpaper),
       petVisible: Boolean(currentPrefs.petVisible),
       petDockMode: currentPrefs.petDockMode || "desktop",
@@ -2604,9 +2610,39 @@ async function pushThemeMaterialToAntigravity(prefs) {
   const tex = prefs.textureEnabled !== false ? "1" : "0";
   const spec = prefs.specularGlow !== false ? "1" : "0";
   const prism = prefs.prismOptics !== false ? "1" : "0";
+  const amb = prefs.ambientFx !== false ? "1" : "0";
+  const mid = prefs.midnightMode ? "1" : "0";
   await evalInAllAppTargets(
-    `document.documentElement.dataset.ghPreset = "${preset}"; document.documentElement.dataset.ghTexture = "${tex}"; document.documentElement.dataset.ghSpecular = "${spec}"; document.documentElement.dataset.ghPrism = "${prism}";`
+    `document.documentElement.dataset.ghPreset = "${preset}"; document.documentElement.dataset.ghTexture = "${tex}"; document.documentElement.dataset.ghSpecular = "${spec}"; document.documentElement.dataset.ghPrism = "${prism}"; document.documentElement.dataset.ghAmbient = "${amb}"; document.documentElement.dataset.ghMidnight = "${mid}";`
   );
+}
+
+let dimRapidClicks = 0;
+let dimRapidAt = 0;
+
+function handleBrightnessRapidTap(source = "dim5") {
+  const now = Date.now();
+  dimRapidClicks = now - dimRapidAt < 2400 ? dimRapidClicks + 1 : 1;
+  dimRapidAt = now;
+  if (dimRapidClicks >= 5) {
+    dimRapidClicks = 0;
+    currentPrefs.midnightMode = !currentPrefs.midnightMode;
+    return { toggled: true, midnightMode: Boolean(currentPrefs.midnightMode), source };
+  }
+  return { toggled: false, midnightMode: Boolean(currentPrefs.midnightMode), source };
+}
+
+function triggerMidnightCeremony(entering, source = "dim5") {
+  if (!entering) return;
+  const unlockRes = recordEasterEggUnlock("midnight");
+  broadcastEvent("easter-egg", {
+    eggId: "midnight",
+    themeFx: "midnight",
+    source,
+    unlockedNow: unlockRes.unlockedNow,
+    unlockedEggs: unlockRes.unlockedEggs,
+    ts: Date.now(),
+  });
 }
 
 function recordEasterEggUnlock(eggId) {
@@ -2679,6 +2715,8 @@ function createHttpServer() {
           textureEnabled: currentPrefs.textureEnabled,
           specularGlow: currentPrefs.specularGlow,
           prismOptics: currentPrefs.prismOptics !== false,
+          ambientFx: currentPrefs.ambientFx !== false,
+          midnightMode: Boolean(currentPrefs.midnightMode),
           petVisible: currentPrefs.petVisible,
           autoAttachTheme: currentPrefs.autoAttachTheme !== false,
           autoExitWithAgy: Boolean(currentPrefs.autoExitWithAgy),
@@ -3866,6 +3904,8 @@ function createHttpServer() {
         const body = await readJsonBody(req);
         let needReinject = false;
         let needMaterialPush = false;
+        let midnightToggled = false;
+        let enterMidnightCeremony = false;
         if (typeof body.bgEnabled === "boolean" && body.bgEnabled !== currentPrefs.bgEnabled) {
           currentPrefs.bgEnabled = body.bgEnabled;
           needReinject = true;
@@ -3877,6 +3917,12 @@ function createHttpServer() {
         if (DIM_LEVELS.includes(Number(body.bgDim))) {
           currentPrefs.bgDim = Number(body.bgDim);
           await pushBgDimToAntigravity(currentPrefs.bgDim);
+          const rapidRes = handleBrightnessRapidTap("panel-dim");
+          if (rapidRes.toggled) {
+            midnightToggled = true;
+            needMaterialPush = true;
+            if (rapidRes.midnightMode) enterMidnightCeremony = true;
+          }
         }
         if (body.bgBlur !== undefined && BLUR_LEVELS.includes(Number(body.bgBlur))) {
           currentPrefs.bgBlur = Number(body.bgBlur);
@@ -3898,12 +3944,25 @@ function createHttpServer() {
           currentPrefs.prismOptics = body.prismOptics;
           needMaterialPush = true;
         }
+        if (typeof body.ambientFx === "boolean" && body.ambientFx !== currentPrefs.ambientFx) {
+          currentPrefs.ambientFx = body.ambientFx;
+          needMaterialPush = true;
+        }
+        if (typeof body.midnightMode === "boolean" && body.midnightMode !== Boolean(currentPrefs.midnightMode)) {
+          currentPrefs.midnightMode = body.midnightMode;
+          midnightToggled = true;
+          needMaterialPush = true;
+          if (currentPrefs.midnightMode) enterMidnightCeremony = true;
+        }
         if (VALID_SPLASH_MODES.includes(body.splashMode)) {
           currentPrefs.splashMode = body.splashMode;
           currentPrefs.splashEnabled = body.splashMode !== "off";
         }
         savePrefs(currentPrefs);
         broadcastEvent("prefs", publicPrefs(currentPrefs));
+        if (enterMidnightCeremony) {
+          triggerMidnightCeremony(true, midnightToggled && DIM_LEVELS.includes(Number(body.bgDim)) ? "panel-dim" : "panel");
+        }
         if (needMaterialPush && !needReinject) {
           await pushThemeMaterialToAntigravity(currentPrefs);
         }
@@ -3912,6 +3971,26 @@ function createHttpServer() {
           scheduleNextTick(5);
           tick().catch(() => {});
         }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            bgEnabled: currentPrefs.bgEnabled,
+            bgMode: currentPrefs.bgMode,
+            bgDim: currentPrefs.bgDim,
+            bgBlur: currentPrefs.bgBlur,
+            themePreset: currentPrefs.themePreset,
+            textureEnabled: currentPrefs.textureEnabled,
+            specularGlow: currentPrefs.specularGlow,
+            prismOptics: currentPrefs.prismOptics !== false,
+            ambientFx: currentPrefs.ambientFx !== false,
+            midnightMode: Boolean(currentPrefs.midnightMode),
+            midnightToggled,
+            hasVideo: fs.existsSync(BG_VIDEO_PATH),
+            hasImage: fs.existsSync(BG_PATH),
+          })
+        );
+        return;
       }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -3925,6 +4004,8 @@ function createHttpServer() {
           textureEnabled: currentPrefs.textureEnabled,
           specularGlow: currentPrefs.specularGlow,
           prismOptics: currentPrefs.prismOptics !== false,
+          ambientFx: currentPrefs.ambientFx !== false,
+          midnightMode: Boolean(currentPrefs.midnightMode),
           hasVideo: fs.existsSync(BG_VIDEO_PATH),
           hasImage: fs.existsSync(BG_PATH),
         })
@@ -4011,15 +4092,31 @@ function createHttpServer() {
     }
 
     if (reqUrl.pathname === "/api/bg-dim") {
+      let midnightToggled = false;
       if (req.method === "POST") {
-        const idx = DIM_LEVELS.indexOf(currentPrefs.bgDim);
-        currentPrefs.bgDim = DIM_LEVELS[(idx + 1) % DIM_LEVELS.length];
-        savePrefs(currentPrefs);
-        broadcastEvent("prefs", publicPrefs(currentPrefs));
-        await pushBgDimToAntigravity(currentPrefs.bgDim);
+        const rapidRes = handleBrightnessRapidTap("bg-dim");
+        if (rapidRes.toggled) {
+          midnightToggled = true;
+          savePrefs(currentPrefs);
+          broadcastEvent("prefs", publicPrefs(currentPrefs));
+          await pushThemeMaterialToAntigravity(currentPrefs);
+          if (rapidRes.midnightMode) triggerMidnightCeremony(true, "bg-dim");
+        } else {
+          const idx = DIM_LEVELS.indexOf(currentPrefs.bgDim);
+          currentPrefs.bgDim = DIM_LEVELS[(idx + 1) % DIM_LEVELS.length];
+          savePrefs(currentPrefs);
+          broadcastEvent("prefs", publicPrefs(currentPrefs));
+          await pushBgDimToAntigravity(currentPrefs.bgDim);
+        }
       }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ bgDim: currentPrefs.bgDim }));
+      res.end(
+        JSON.stringify({
+          bgDim: currentPrefs.bgDim,
+          midnightToggled,
+          midnightMode: Boolean(currentPrefs.midnightMode),
+        })
+      );
       return;
     }
 
@@ -4725,7 +4822,9 @@ function buildInjectionScript(
   textureEnabled = true,
   specularGlow = true,
   useEmbeddedPet = USE_EMBEDDED_PET,
-  prismOptics = true
+  prismOptics = true,
+  ambientFx = true,
+  midnightMode = false
 ) {
   const initialScale = bgScaleForBlur(initialBlur);
   const safePreset = THEME_PRESETS.includes(themePreset) ? themePreset : "balcony";
@@ -4834,6 +4933,8 @@ function buildInjectionScript(
   document.documentElement.dataset.ghTexture = "${textureEnabled ? "1" : "0"}";
   document.documentElement.dataset.ghSpecular = "${specularGlow ? "1" : "0"}";
   document.documentElement.dataset.ghPrism = "${prismOptics ? "1" : "0"}";
+  document.documentElement.dataset.ghAmbient = "${ambientFx ? "1" : "0"}";
+  document.documentElement.dataset.ghMidnight = "${midnightMode ? "1" : "0"}";
   document.documentElement.dataset.ghWorkState = peekWorkState || "idle";
   document.documentElement.dataset.ghPetShadow = "${currentPrefs.petShadow !== false ? "1" : "0"}";
 
@@ -4941,16 +5042,16 @@ function buildInjectionScript(
     html[data-gh-preset="balcony"] {
       --gh-grain-img: url("${SILK_TILE_URL}");
       --gh-grain-size: 64px 64px;
-      --gh-spec-core: rgba(224, 234, 248, 0.08);
-      --gh-spec-mid: rgba(242, 206, 162, 0.035);
+      --gh-spec-core: rgba(224, 234, 248, 0.13);
+      --gh-spec-mid: rgba(242, 206, 162, 0.055);
       --gh-blur-panel: 28px;
       --gh-sat-panel: 128%;
       --gh-blur-card: 20px;
       --gh-sat-card: 122%;
       --gh-top-sheen: rgba(226, 236, 250, 0.065);
-      --gh-rim-cool: rgba(148, 182, 222, 0.34);
-      --gh-rim-gold: rgba(238, 198, 142, 0.34);
-      --gh-rim-warm: rgba(188, 162, 208, 0.24);
+      --gh-rim-cool: rgba(148, 188, 234, 0.46);
+      --gh-rim-gold: rgba(242, 204, 148, 0.44);
+      --gh-rim-warm: rgba(188, 162, 208, 0.28);
       --gh-bevel-border: rgba(192, 210, 236, 0.20);
       --gh-bevel-inner-dark: rgba(6, 10, 20, 0.34);
       --gh-bevel-inner-light: rgba(226, 236, 250, 0.07);
@@ -5029,7 +5130,7 @@ function buildInjectionScript(
         linear-gradient(135deg, var(--gh-glass-a) 0%, var(--gh-glass-b) 54%, var(--gh-glass-c) 100%) !important;
     }
     html[data-gh-preset="balcony"] #gemini-hakimi-sidebar-art {
-      opacity: 0.40 !important;
+      opacity: 0.78 !important;
     }
     html[data-gh-preset="velvet"] {
       --gh-grain-img: url("${SILK_TILE_URL}");
@@ -6508,6 +6609,113 @@ function buildInjectionScript(
     }
     html[data-gh-prism="1"] .agy-user-bubble-frame.gh-turn-ping {
       animation: ghTurnPing 0.72s cubic-bezier(0.22, 1, 0.36, 1) 1 !important;
+    }
+
+    /* --- Living Twilight Code/Particle Atmosphere & Midnight Companion Mode --- */
+    @keyframes ghAstroCW {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes ghAstroCCW {
+      from { transform: rotate(360deg); }
+      to { transform: rotate(0deg); }
+    }
+    @keyframes ghMoonFloat {
+      0%, 100% { opacity: 0.88; transform: translateY(0px) scale(1); }
+      50% { opacity: 1; transform: translateY(-3px) scale(1.03); }
+    }
+    #gh-prism-astrolabe {
+      position: absolute;
+      right: -110px;
+      top: 44%;
+      width: min(560px, 46vw);
+      height: min(560px, 46vw);
+      transform: translateY(-50%);
+      z-index: 3;
+      pointer-events: none !important;
+      opacity: 0.30;
+      transition: opacity 0.35s ease;
+    }
+    #gh-prism-astrolabe .gh-astro-cw {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: ghAstroCW 56s linear infinite;
+    }
+    #gh-prism-astrolabe .gh-astro-ccw {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: ghAstroCCW 84s linear infinite;
+    }
+    #gh-prism-astrolabe .gh-midnight-moon {
+      opacity: 0;
+      transition: opacity 0.55s ease;
+      transform-box: fill-box;
+      transform-origin: center;
+    }
+    #gh-prism-stage {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 4;
+      pointer-events: none !important;
+      opacity: 0.96;
+      transition: opacity 0.30s ease;
+    }
+    html[data-gh-ambient="0"] #gh-prism-astrolabe,
+    html[data-gh-ambient="0"] #gh-prism-stage,
+    html[data-gh-browser-hole="1"] #gh-prism-astrolabe,
+    html[data-gh-browser-hole="1"] #gh-prism-stage {
+      opacity: 0 !important;
+    }
+    html[data-gh-midnight="1"][data-gh-ambient="1"]:not([data-gh-browser-hole="1"]) #gh-prism-astrolabe {
+      opacity: 0.44;
+    }
+    html[data-gh-midnight="1"] #gh-prism-astrolabe .gh-midnight-moon {
+      opacity: 0.94;
+      animation: ghMoonFloat 6.4s ease-in-out infinite;
+    }
+    html[data-gh-midnight="1"] #\${BG_LAYER_ID}::before {
+      background:
+        radial-gradient(ellipse 46% 42% at 82% 16%, rgba(255, 224, 162, 0.18), transparent 72%),
+        linear-gradient(96deg, rgba(4, 7, 16, 0.72) 0%, rgba(10, 12, 28, 0.44) 48%, rgba(18, 16, 36, 0.20) 100%) !important;
+    }
+    html[data-gh-midnight="1"][data-gh-work-state="idle"] .surface-composer {
+      box-shadow:
+        0 4px 14px rgba(4, 6, 18, 0.56),
+        0 22px 54px rgba(6, 8, 26, 0.58),
+        0 0 24px rgba(244, 206, 146, 0.18) !important;
+    }
+    #gh-midnight-pill {
+      position: fixed;
+      top: 48px;
+      right: 18px;
+      z-index: 99990;
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(250, 218, 154, 0.44);
+      background: linear-gradient(135deg, rgba(14, 18, 42, 0.84), rgba(32, 24, 52, 0.80));
+      color: #fef3c7;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.3;
+      cursor: pointer;
+      user-select: none;
+      -webkit-backdrop-filter: blur(14px) saturate(150%);
+      backdrop-filter: blur(14px) saturate(150%);
+      box-shadow: 0 4px 16px rgba(4, 6, 18, 0.48), 0 0 14px rgba(250, 216, 146, 0.20), inset 0 1px 0 rgba(255, 246, 216, 0.22);
+      transition: transform 0.22s cubic-bezier(0.22, 1.24, 0.36, 1), border-color 0.18s ease, box-shadow 0.18s ease;
+    }
+    #gh-midnight-pill:hover {
+      transform: translateY(-1px) scale(1.02);
+      border-color: rgba(253, 230, 138, 0.72);
+      box-shadow: 0 6px 20px rgba(4, 6, 18, 0.56), 0 0 18px rgba(250, 216, 146, 0.32), inset 0 1px 0 rgba(255, 248, 224, 0.32);
+    }
+    html[data-gh-midnight="1"] #gh-midnight-pill {
+      display: inline-flex;
     }
   \`;
   if (BG_ENABLED) {
@@ -8435,8 +8643,626 @@ function buildInjectionScript(
     }
   }
 
-  // Cleanly remove any legacy sparkles layer (wallpaper itself provides natural animation)
+  // Mount Crisp Twilight Code/Particle Stage & Celestial Astrolabe inside bgLayer (above blurred/dimmed wallpaper, behind #root)
   document.getElementById(SPARKLES_ID)?.remove();
+  const ASTROLABE_ID = "gh-prism-astrolabe";
+  const AMBIENT_STAGE_ID = "gh-prism-stage";
+  const MIDNIGHT_PILL_ID = "gh-midnight-pill";
+  document.getElementById(ASTROLABE_ID)?.remove();
+  document.getElementById(AMBIENT_STAGE_ID)?.remove();
+  document.getElementById(MIDNIGHT_PILL_ID)?.remove();
+
+  let astroEl = null;
+  let ambientCanvas = null;
+  let ambientCtx = null;
+  let ambientRaf = 0;
+  let ambientPrevTs = 0;
+  let ambientW = window.innerWidth || 1280;
+  let ambientH = window.innerHeight || 800;
+  let ambientPtrX = -9999;
+  let ambientPtrY = -9999;
+  let lastTrailAt = 0;
+  let cachedAmbientCompRect = null;
+  let lastAmbientCompAt = 0;
+  let ambientNextMeteorAt = 1600;
+  let midnightPillEl = null;
+
+  const PRISM_CODE_TOKENS = [
+    "async fn",
+    "const λ",
+    "0x1F4A",
+    "✦ 60fps",
+    "Promise<✦>",
+    "vec3(0.4,0.7,1)",
+    "// twilight",
+    "yield*",
+    "::prism",
+    "await dawn",
+    "return ∞",
+    "∇·E = 0",
+    "=> { ✦ }",
+    "gl_FragColor"
+  ];
+  const PRISM_RGB = [
+    [140, 200, 255],
+    [184, 164, 255],
+    [255, 212, 138],
+    [244, 166, 212]
+  ];
+  const PRISM_HEX = ["#8CC8FF", "#B8A4FF", "#FFD48A", "#F4A6D4"];
+  const PETAL_HEX = ["#9BD0FF", "#CEB6FF", "#FFD89E"];
+  const ambientSprites = { stars: [], petals: [] };
+  const ambientNodes = [];
+  const ambientCodeNodes = [];
+  const ambientMeteors = [];
+  const ambientEmbers = [];
+  const ambientTrails = [];
+  const ambientRipples = [];
+
+  function makePrismStarSprite(col, sz) {
+    const cv = document.createElement("canvas");
+    cv.width = sz;
+    cv.height = sz;
+    const g = cv.getContext("2d");
+    if (!g) return cv;
+    const c = sz / 2;
+    const ry = sz * 0.44;
+    const rx = sz * 0.34;
+    const w = sz * 0.08;
+    g.translate(c, c);
+    const aura = g.createRadialGradient(0, 0, w * 0.3, 0, 0, sz * 0.46);
+    aura.addColorStop(0, "#FFFFFF");
+    aura.addColorStop(0.28, col);
+    aura.addColorStop(1, "rgba(255,255,255,0)");
+    g.globalAlpha = 0.54;
+    g.fillStyle = aura;
+    g.beginPath();
+    g.arc(0, 0, sz * 0.46, 0, Math.PI * 2);
+    g.fill();
+    g.globalAlpha = 0.96;
+    g.fillStyle = "#FFFFFF";
+    g.beginPath();
+    g.moveTo(0, -ry);
+    g.quadraticCurveTo(w * 0.35, -w * 0.35, rx, 0);
+    g.quadraticCurveTo(w * 0.35, w * 0.35, 0, ry);
+    g.quadraticCurveTo(-w * 0.35, w * 0.35, -rx, 0);
+    g.quadraticCurveTo(-w * 0.35, -w * 0.35, 0, -ry);
+    g.closePath();
+    g.fill();
+    return cv;
+  }
+
+  function makePrismPetalSprite(col, sz) {
+    const cv = document.createElement("canvas");
+    cv.width = sz;
+    cv.height = sz;
+    const g = cv.getContext("2d");
+    if (!g) return cv;
+    const c = sz / 2;
+    g.translate(c, c);
+    const gr = g.createLinearGradient(-c * 0.4, -c * 0.6, c * 0.4, c * 0.6);
+    gr.addColorStop(0, "#FFFFFF");
+    gr.addColorStop(0.45, col);
+    gr.addColorStop(1, "rgba(255,255,255,0.12)");
+    g.fillStyle = gr;
+    g.beginPath();
+    g.moveTo(0, -sz * 0.36);
+    g.bezierCurveTo(sz * 0.24, -sz * 0.14, sz * 0.22, sz * 0.22, 0, sz * 0.34);
+    g.bezierCurveTo(-sz * 0.22, sz * 0.22, -sz * 0.24, -sz * 0.14, 0, -sz * 0.36);
+    g.closePath();
+    g.fill();
+    return cv;
+  }
+
+  function ensureAmbientSprites() {
+    if (ambientSprites.stars.length) return;
+    for (let i = 0; i < PRISM_HEX.length; i++) {
+      ambientSprites.stars.push(makePrismStarSprite(PRISM_HEX[i], 52));
+    }
+    for (let i = 0; i < PETAL_HEX.length; i++) {
+      ambientSprites.petals.push(makePrismPetalSprite(PETAL_HEX[i], 34));
+    }
+  }
+
+  function initAmbientField() {
+    ambientNodes.length = 0;
+    ambientCodeNodes.length = 0;
+    const w = Math.max(480, ambientW);
+    const h = Math.max(360, ambientH);
+    // 18 diamond stars + 22 bokeh/fireflies + 10 petals
+    for (let i = 0; i < 50; i++) {
+      const kind = i < 18 ? "diamond" : i < 40 ? "bokeh" : "petal";
+      const depth = 0.35 + Math.random() * 0.65;
+      ambientNodes.push({
+        kind,
+        x: Math.random() * w,
+        y: Math.random() * h,
+        vx: kind === "petal" ? 11 + Math.random() * 14 : (Math.random() - 0.5) * 8,
+        vy: kind === "petal" ? 16 + Math.random() * 18 : -(6 + Math.random() * 12) * depth,
+        size: kind === "diamond" ? 9 + Math.random() * 12 : kind === "bokeh" ? 2.2 + Math.random() * 4.0 : 8 + Math.random() * 6,
+        rot: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 0.75,
+        phase: Math.random() * Math.PI * 2,
+        speed: 0.001 + Math.random() * 0.0016,
+        depth,
+        idx: i % 4,
+        pIdx: i % 3,
+      });
+    }
+    for (let i = 0; i < PRISM_CODE_TOKENS.length; i++) {
+      const lane = i < 4 ? Math.random() * 0.32 : 0.44 + Math.random() * 0.54;
+      ambientCodeNodes.push({
+        text: PRISM_CODE_TOKENS[i],
+        x: lane * w,
+        y: Math.random() * h,
+        vy: -(8 + Math.random() * 11),
+        vx: (Math.random() - 0.5) * 4,
+        fontSize: i % 3 === 0 ? 12.5 : 11,
+        phase: Math.random() * Math.PI * 2,
+        idx: i % 4,
+      });
+    }
+  }
+
+  function resizeAmbientStage() {
+    if (!ambientCanvas || !bgLayer) return;
+    const r = bgLayer.getBoundingClientRect();
+    ambientW = Math.max(1, Math.round((r && r.width > 16 ? r.width : window.innerWidth) || 1280));
+    ambientH = Math.max(1, Math.round((r && r.height > 16 ? r.height : window.innerHeight) || 800));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ambientCanvas.width = Math.max(1, Math.floor(ambientW * dpr));
+    ambientCanvas.height = Math.max(1, Math.floor(ambientH * dpr));
+    ambientCtx = ambientCanvas.getContext("2d");
+    if (ambientCtx) ambientCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function spawnAmbientMeteor(ts, isMidnight) {
+    const startX = (0.14 + Math.random() * 0.62) * ambientW;
+    const startY = (0.04 + Math.random() * 0.22) * ambientH;
+    const speed = isMidnight ? 310 + Math.random() * 140 : 420 + Math.random() * 200;
+    const angle = 0.36 + Math.random() * 0.22;
+    const colIdx = isMidnight ? (Math.random() < 0.6 ? 2 : 0) : Math.floor(Math.random() * 3);
+    ambientMeteors.push({
+      x: startX,
+      y: startY,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      len: isMidnight ? 96 + Math.random() * 48 : 115 + Math.random() * 68,
+      t0: ts,
+      dur: isMidnight ? 820 : 660 + Math.random() * 240,
+      colIdx,
+      lastEmber: ts,
+    });
+  }
+
+  function spawnAmbientBurst(x, y, count) {
+    if (
+      instanceDisposed ||
+      document.hidden ||
+      window.__ghSplashActive ||
+      document.documentElement.dataset.ghAmbient === "0" ||
+      document.documentElement.dataset.ghBrowserHole === "1"
+    ) {
+      return;
+    }
+    const n = Math.min(10, count || 6);
+    for (let i = 0; i < n; i++) {
+      const ang = (Math.PI * 2 * i) / n + (Math.random() - 0.5) * 0.35;
+      const spd = 38 + Math.random() * 78;
+      if (ambientTrails.length < 68) {
+        ambientTrails.push({
+          x,
+          y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd - 10,
+          life: 0,
+          maxLife: 0.44 + Math.random() * 0.32,
+          size: 7 + Math.random() * 6,
+          colIdx: i % 4,
+          star: true,
+        });
+      }
+    }
+    if (ambientRipples.length < 6) {
+      ambientRipples.push({ x, y, life: 0, maxLife: 0.58, maxR: 50 });
+    }
+    kickAmbientStage();
+  }
+
+  function drawAmbientStageFrame(ts) {
+    ambientRaf = 0;
+    if (instanceDisposed || !ambientCtx || !ambientCanvas) return;
+    if (
+      document.hidden ||
+      window.__ghSplashActive ||
+      document.documentElement.dataset.ghAmbient === "0" ||
+      document.documentElement.dataset.ghBrowserHole === "1"
+    ) {
+      ambientCtx.clearRect(0, 0, ambientW, ambientH);
+      ambientPrevTs = 0;
+      return;
+    }
+
+    const dt = ambientPrevTs ? Math.min(0.05, Math.max(0.004, (ts - ambientPrevTs) / 1000)) : 0.016;
+    ambientPrevTs = ts;
+    ambientCtx.clearRect(0, 0, ambientW, ambientH);
+    ensureAmbientSprites();
+
+    const isMidnight = document.documentElement.dataset.ghMidnight === "1";
+    const ws = document.documentElement.dataset.ghWorkState || peekWorkState || "idle";
+    const isThinking = wasRunning || ws === "think" || ws === "tool" || ws === "result";
+    const speedMul = isMidnight ? 0.55 : isThinking ? 1.5 : 1.0;
+
+    if (ts - lastAmbientCompAt > 620) {
+      lastAmbientCompAt = ts;
+      const ac = findActiveComposer();
+      if (ac) {
+        const cr = ac.getBoundingClientRect();
+        cachedAmbientCompRect = cr && cr.width > 100 ? cr : null;
+      } else {
+        cachedAmbientCompRect = null;
+      }
+    }
+
+    const pxOff = ambientPtrX > 0 ? (ambientPtrX / Math.max(1, ambientW) - 0.5) * 14 : 0;
+    const pyOff = ambientPtrY > 0 ? (ambientPtrY / Math.max(1, ambientH) - 0.5) * 10 : 0;
+
+    // 1. Drifting twilight code filaments (crisp over right/margin workspace, soft in left chat column)
+    ambientCtx.save();
+    ambientCtx.textBaseline = "middle";
+    for (let i = 0; i < ambientCodeNodes.length; i++) {
+      const c = ambientCodeNodes[i];
+      c.y += c.vy * speedMul * dt;
+      c.x += (c.vx + Math.sin(ts * 0.0007 + c.phase) * 5) * dt;
+      if (c.y < -24) {
+        c.y = ambientH + 22;
+        const lane = i < 4 ? Math.random() * 0.32 : 0.44 + Math.random() * 0.54;
+        c.x = lane * ambientW;
+      }
+      if (c.x < -90) c.x = ambientW + 40;
+      if (c.x > ambientW + 90) c.x = -40;
+      const colBias = c.x < ambientW * 0.42 ? 0.56 : 1.0;
+      const pulse = 0.55 + 0.45 * Math.sin(ts * 0.0014 + c.phase);
+      const baseA = (isMidnight ? 0.16 : isThinking ? 0.28 : 0.21) * colBias * pulse;
+      const rgb = isMidnight ? (i % 2 === 0 ? [255, 217, 138] : [186, 208, 245]) : PRISM_RGB[c.idx];
+      ambientCtx.font = '500 ' + c.fontSize + 'px "SF Mono", Menlo, Consolas, monospace';
+      ambientCtx.fillStyle = "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + baseA.toFixed(3) + ")";
+      ambientCtx.shadowColor = "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + (baseA * 0.9).toFixed(3) + ")";
+      ambientCtx.shadowBlur = 7;
+      ambientCtx.fillText(c.text, c.x - pxOff * 0.35, c.y - pyOff * 0.35);
+    }
+    ambientCtx.restore();
+
+    // 2. Diamond stars, bokeh / golden fireflies, evening petals
+    for (let i = 0; i < ambientNodes.length; i++) {
+      const p = ambientNodes[i];
+      p.x += (p.vx * speedMul + Math.sin(ts * 0.0008 + p.phase) * 6) * dt;
+      p.y += p.vy * speedMul * dt;
+      p.rot += p.vRot * dt;
+      if (p.x < -28) p.x = ambientW + 26;
+      if (p.x > ambientW + 28) p.x = -26;
+      if (p.y < -28) p.y = ambientH + 26;
+      if (p.y > ambientH + 28) p.y = -26;
+
+      const sx = p.x - pxOff * p.depth;
+      const sy = p.y - pyOff * p.depth;
+      const wave = 0.28 + 0.72 * (0.5 + 0.5 * Math.sin(ts * p.speed + p.phase));
+      const baseAlpha = (isMidnight ? 0.44 : isThinking ? 0.52 : 0.42) * wave;
+
+      if (p.kind === "diamond") {
+        const s = p.size * (0.85 + 0.22 * wave);
+        ambientCtx.save();
+        ambientCtx.translate(sx, sy);
+        ambientCtx.rotate(Math.sin(p.rot) * 0.2);
+        ambientCtx.globalAlpha = baseAlpha * (isMidnight ? 0.65 : 0.95);
+        ambientCtx.drawImage(ambientSprites.stars[p.idx], -s * 0.5, -s * 0.5, s, s);
+        ambientCtx.restore();
+      } else if (p.kind === "bokeh") {
+        const rgb = isMidnight ? (p.idx % 2 === 0 ? [255, 217, 138] : [255, 190, 107]) : PRISM_RGB[p.idx];
+        const rad = p.size * (isMidnight ? 1.28 : 0.95) * (0.85 + 0.35 * wave);
+        const bg = ambientCtx.createRadialGradient(sx, sy, 0, sx, sy, rad * 2.4);
+        bg.addColorStop(0, "rgba(255,252,235," + Math.min(1, baseAlpha * (isMidnight ? 1.15 : 0.85)).toFixed(3) + ")");
+        bg.addColorStop(0.38, "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + (baseAlpha * 0.72).toFixed(3) + ")");
+        bg.addColorStop(1, "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ",0)");
+        ambientCtx.fillStyle = bg;
+        ambientCtx.beginPath();
+        ambientCtx.arc(sx, sy, rad * 2.4, 0, Math.PI * 2);
+        ambientCtx.fill();
+      } else if (!isMidnight) {
+        const tilt = 0.45 + 0.55 * Math.abs(Math.cos(p.rot));
+        ambientCtx.save();
+        ambientCtx.translate(sx, sy);
+        ambientCtx.rotate(p.rot * 0.65);
+        ambientCtx.scale(tilt, 1);
+        ambientCtx.globalAlpha = baseAlpha * 0.68;
+        ambientCtx.drawImage(ambientSprites.petals[p.pIdx], -p.size * 0.5, -p.size * 0.5, p.size, p.size);
+        ambientCtx.restore();
+      }
+    }
+
+    // 3. Composer rising sparks
+    if (cachedAmbientCompRect && cachedAmbientCompRect.left < ambientW && Math.random() < (isThinking ? 0.28 : 0.12) && ambientTrails.length < 68) {
+      const span = Math.max(40, Math.min(cachedAmbientCompRect.width - 40, ambientW - cachedAmbientCompRect.left));
+      ambientTrails.push({
+        x: cachedAmbientCompRect.left + 20 + Math.random() * span,
+        y: cachedAmbientCompRect.top + 2,
+        vx: (Math.random() - 0.5) * 16,
+        vy: -(22 + Math.random() * 24),
+        life: 0,
+        maxLife: 0.85 + Math.random() * 0.5,
+        size: 5 + Math.random() * 4.5,
+        colIdx: isMidnight ? 2 : Math.floor(Math.random() * 4),
+        star: false,
+      });
+    }
+
+    // 4. Occasional shooting meteors
+    if (ts >= ambientNextMeteorAt) {
+      spawnAmbientMeteor(ts, isMidnight);
+      ambientNextMeteorAt =
+        ts + (isMidnight ? 4200 + Math.random() * 3200 : isThinking ? 1600 + Math.random() * 1200 : 3200 + Math.random() * 2400);
+    }
+    for (let i = ambientMeteors.length - 1; i >= 0; i--) {
+      const m = ambientMeteors[i];
+      if (ts < m.t0) continue;
+      const p = (ts - m.t0) / m.dur;
+      if (p >= 1) {
+        ambientMeteors.splice(i, 1);
+        continue;
+      }
+      const el = (ts - m.t0) / 1000;
+      const hx = m.x + m.vx * el;
+      const hy = m.y + m.vy * el;
+      const sp = Math.hypot(m.vx, m.vy) || 1;
+      const tx = hx - (m.vx / sp) * m.len;
+      const ty = hy - (m.vy / sp) * m.len;
+      const fade = Math.sin(p * Math.PI);
+      const rgb = PRISM_RGB[m.colIdx];
+      const lg = ambientCtx.createLinearGradient(tx, ty, hx, hy);
+      lg.addColorStop(0, "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ",0)");
+      lg.addColorStop(0.6, "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + (fade * 0.54).toFixed(3) + ")");
+      lg.addColorStop(1, "rgba(255,255,255," + (fade * 0.90).toFixed(3) + ")");
+      ambientCtx.save();
+      ambientCtx.strokeStyle = lg;
+      ambientCtx.lineWidth = 1.75;
+      ambientCtx.lineCap = "round";
+      ambientCtx.beginPath();
+      ambientCtx.moveTo(tx, ty);
+      ambientCtx.lineTo(hx, hy);
+      ambientCtx.stroke();
+      const hg = ambientCtx.createRadialGradient(hx, hy, 0, hx, hy, 6.5);
+      hg.addColorStop(0, "rgba(255,255,255," + (fade * 0.92).toFixed(3) + ")");
+      hg.addColorStop(1, "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ",0)");
+      ambientCtx.fillStyle = hg;
+      ambientCtx.beginPath();
+      ambientCtx.arc(hx, hy, 6.5, 0, Math.PI * 2);
+      ambientCtx.fill();
+      ambientCtx.restore();
+      if (ts - m.lastEmber > 56 && ambientEmbers.length < 32) {
+        m.lastEmber = ts;
+        ambientEmbers.push({
+          x: hx,
+          y: hy,
+          vx: (Math.random() - 0.5) * 24,
+          vy: 10 + Math.random() * 18,
+          life: 0,
+          maxLife: 0.4 + Math.random() * 0.25,
+          colIdx: m.colIdx,
+        });
+      }
+    }
+
+    for (let i = ambientEmbers.length - 1; i >= 0; i--) {
+      const e = ambientEmbers[i];
+      e.life += dt;
+      if (e.life >= e.maxLife) { ambientEmbers.splice(i, 1); continue; }
+      e.x += e.vx * dt;
+      e.y += e.vy * dt;
+      const a = 1 - e.life / e.maxLife;
+      const rgb = PRISM_RGB[e.colIdx];
+      ambientCtx.fillStyle = "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + (a * 0.78).toFixed(3) + ")";
+      ambientCtx.beginPath();
+      ambientCtx.arc(e.x, e.y, 1.35, 0, Math.PI * 2);
+      ambientCtx.fill();
+    }
+
+    // 5. Cursor stardust & ripples
+    for (let i = ambientTrails.length - 1; i >= 0; i--) {
+      const tr = ambientTrails[i];
+      tr.life += dt;
+      if (tr.life >= tr.maxLife) { ambientTrails.splice(i, 1); continue; }
+      tr.x += tr.vx * dt;
+      tr.y += tr.vy * dt;
+      tr.vx *= 0.96;
+      tr.vy *= 0.96;
+      const k = 1 - tr.life / tr.maxLife;
+      const s = tr.size * k;
+      ambientCtx.save();
+      ambientCtx.globalAlpha = k * 0.88;
+      if (tr.star) {
+        ambientCtx.drawImage(ambientSprites.stars[tr.colIdx], tr.x - s * 0.5, tr.y - s * 0.5, s, s);
+      } else {
+        const rgb = PRISM_RGB[tr.colIdx];
+        ambientCtx.fillStyle = "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + (k * 0.74).toFixed(3) + ")";
+        ambientCtx.beginPath();
+        ambientCtx.arc(tr.x, tr.y, Math.max(0.8, s * 0.25), 0, Math.PI * 2);
+        ambientCtx.fill();
+      }
+      ambientCtx.restore();
+    }
+
+    for (let i = ambientRipples.length - 1; i >= 0; i--) {
+      const rp = ambientRipples[i];
+      rp.life += dt;
+      if (rp.life >= rp.maxLife) { ambientRipples.splice(i, 1); continue; }
+      const p = rp.life / rp.maxLife;
+      const rad = 6 + rp.maxR * (1 - Math.pow(1 - p, 2.2));
+      ambientCtx.save();
+      ambientCtx.strokeStyle = isMidnight
+        ? "rgba(255, 218, 142, " + ((1 - p) * 0.62).toFixed(3) + ")"
+        : "rgba(140, 200, 255, " + ((1 - p) * 0.60).toFixed(3) + ")";
+      ambientCtx.lineWidth = 1.35;
+      ambientCtx.beginPath();
+      ambientCtx.arc(rp.x, rp.y, rad, 0, Math.PI * 2);
+      ambientCtx.stroke();
+      ambientCtx.restore();
+    }
+
+    ambientRaf = requestAnimationFrame(drawAmbientStageFrame);
+  }
+
+  function kickAmbientStage() {
+    if (instanceDisposed || !ambientCanvas || ambientRaf) return;
+    if (
+      !document.hidden &&
+      !window.__ghSplashActive &&
+      document.documentElement.dataset.ghAmbient !== "0" &&
+      document.documentElement.dataset.ghBrowserHole !== "1"
+    ) {
+      ambientRaf = requestAnimationFrame(drawAmbientStageFrame);
+    } else if (ambientCtx) {
+      ambientCtx.clearRect(0, 0, ambientW, ambientH);
+    }
+  }
+
+  function syncAmbientAtmosphereState() {
+    if (document.documentElement.dataset.ghAmbient === "0") {
+      if (ambientRaf) { cancelAnimationFrame(ambientRaf); ambientRaf = 0; }
+      if (ambientCtx) ambientCtx.clearRect(0, 0, ambientW, ambientH);
+    } else {
+      resizeAmbientStage();
+      kickAmbientStage();
+    }
+  }
+
+  function formatMidnightPillLabel() {
+    if (sidebarLang === "en") return "🌙 Midnight Companion · Click to exit";
+    if (sidebarLang === "ja") return "🌙 深夜同伴中 · クリックで終了";
+    if (sidebarLang === "ko") return "🌙 심야 동반 중 · 클릭하여 종료";
+    if (sidebarLang === "zh-TW") return "🌙 深夜陪伴中 · 點此退出";
+    return "🌙 深夜陪伴中 · 点此退出";
+  }
+
+  function syncMidnightCompanionUi() {
+    if (midnightPillEl) {
+      midnightPillEl.textContent = formatMidnightPillLabel();
+    }
+  }
+
+  if (BG_ENABLED && bgLayer) {
+    astroEl = document.createElement("div");
+    astroEl.id = ASTROLABE_ID;
+    astroEl.setAttribute("aria-hidden", "true");
+    astroEl.innerHTML =
+      '<svg viewBox="0 0 600 600" width="100%" height="100%" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+      "<defs>" +
+      '<linearGradient id="gh-arc-a" x1="0" y1="0" x2="1" y2="1">' +
+      '<stop offset="0%" stop-color="#8CC8FF" stop-opacity="0.72"/>' +
+      '<stop offset="50%" stop-color="#B8A4FF" stop-opacity="0.38"/>' +
+      '<stop offset="100%" stop-color="#FFD48A" stop-opacity="0.16"/>' +
+      "</linearGradient>" +
+      '<linearGradient id="gh-arc-b" x1="1" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="#FFD48A" stop-opacity="0.58"/>' +
+      '<stop offset="100%" stop-color="#8CC8FF" stop-opacity="0.24"/>' +
+      "</linearGradient>" +
+      "</defs>" +
+      '<g class="gh-astro-cw">' +
+      '<circle cx="300" cy="300" r="256" stroke="url(#gh-arc-a)" stroke-width="1" stroke-dasharray="10 8 2 8"/>' +
+      '<circle cx="300" cy="300" r="236" stroke="#8CC8FF" stroke-opacity="0.22" stroke-width="0.75" stroke-dasharray="3 18"/>' +
+      '<path d="M300 40 L304 49 L300 58 L296 49 Z" fill="#8CC8FF"/>' +
+      '<circle cx="556" cy="300" r="3" fill="#FFD48A"/>' +
+      "</g>" +
+      '<g class="gh-astro-ccw">' +
+      '<circle cx="300" cy="300" r="196" stroke="url(#gh-arc-b)" stroke-width="0.95" stroke-dasharray="28 14 4 14"/>' +
+      '<circle cx="300" cy="300" r="168" stroke="#B8A4FF" stroke-opacity="0.18" stroke-width="0.7"/>' +
+      '<circle cx="104" cy="300" r="2.6" fill="#F4A6D4"/>' +
+      '<path d="M300 489 L303 496 L300 503 L297 496 Z" fill="#B8A4FF"/>' +
+      "</g>" +
+      '<g class="gh-midnight-moon">' +
+      '<circle cx="430" cy="145" r="38" fill="rgba(255, 224, 152, 0.12)"/>' +
+      '<path d="M438 117 A27 27 0 1 0 457 161 A22 22 0 1 1 438 117 Z" fill="#FDE68A" fill-opacity="0.82"/>' +
+      '<circle cx="404" cy="128" r="1.8" fill="#FFF3C4"/>' +
+      '<circle cx="465" cy="134" r="1.5" fill="#93C5FD"/>' +
+      "</g>" +
+      "</svg>";
+    bgLayer.appendChild(astroEl);
+
+    ambientCanvas = document.createElement("canvas");
+    ambientCanvas.id = AMBIENT_STAGE_ID;
+    ambientCanvas.setAttribute("aria-hidden", "true");
+    bgLayer.appendChild(ambientCanvas);
+
+    resizeAmbientStage();
+    initAmbientField();
+    if (!window.__ghSplashActive) kickAmbientStage();
+  }
+
+  midnightPillEl = document.createElement("button");
+  midnightPillEl.type = "button";
+  midnightPillEl.id = MIDNIGHT_PILL_ID;
+  midnightPillEl.textContent = formatMidnightPillLabel();
+  midnightPillEl.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    document.documentElement.dataset.ghMidnight = "0";
+    fetch("http://127.0.0.1:${PORT}/api/wallpaper", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ midnightMode: false }),
+    }).catch(() => {});
+  });
+  document.body.appendChild(midnightPillEl);
+
+  const onAmbientPointerMove = (ev) => {
+    const dx = ev.clientX - ambientPtrX;
+    const dy = ev.clientY - ambientPtrY;
+    ambientPtrX = ev.clientX;
+    ambientPtrY = ev.clientY;
+    if (
+      instanceDisposed ||
+      !ambientCanvas ||
+      document.hidden ||
+      window.__ghSplashActive ||
+      document.documentElement.dataset.ghAmbient === "0" ||
+      document.documentElement.dataset.ghBrowserHole === "1"
+    ) {
+      return;
+    }
+    if (ev.clientX > ambientW) return;
+    const now = performance.now();
+    if (now - lastTrailAt > 36 && dx * dx + dy * dy > 24 && ambientTrails.length < 68) {
+      lastTrailAt = now;
+      const isMid = document.documentElement.dataset.ghMidnight === "1";
+      ambientTrails.push({
+        x: ev.clientX + (Math.random() - 0.5) * 6,
+        y: ev.clientY + (Math.random() - 0.5) * 6,
+        vx: dx * 0.22 + (Math.random() - 0.5) * 16,
+        vy: dy * 0.22 + (Math.random() - 0.5) * 16 - 6,
+        life: 0,
+        maxLife: 0.48 + Math.random() * 0.24,
+        size: 6.5 + Math.random() * 5,
+        colIdx: isMid ? 2 : Math.floor(Math.random() * 4),
+        star: true,
+      });
+    }
+  };
+  const onAmbientPointerDown = (ev) => {
+    if (ev.button !== 0 || !ambientCanvas || ev.clientX > ambientW) return;
+    if (
+      ev.target &&
+      ev.target.closest &&
+      ev.target.closest('input, textarea, [contenteditable="true"], [role="menu"], [role="dialog"], .surface-composer, #' + MIDNIGHT_PILL_ID)
+    ) {
+      return;
+    }
+    spawnAmbientBurst(ev.clientX, ev.clientY, 6);
+  };
+  const onAmbientVisibility = () => syncAmbientAtmosphereState();
+  const onAmbientResize = () => { resizeAmbientStage(); };
+  document.addEventListener("pointermove", onAmbientPointerMove, { passive: true });
+  document.addEventListener("pointerdown", onAmbientPointerDown, { passive: true });
+  document.addEventListener("visibilitychange", onAmbientVisibility);
+  window.addEventListener("resize", onAmbientResize);
 
   // Dynamic background reframing & pixel-exact see-through cutout for native Electron browserWcv holes ([data-browser-hole])
   function getActiveBrowserHoleRects() {
@@ -8548,6 +9374,7 @@ function buildInjectionScript(
       lastFramingHasHole = hasHole;
       if (hasHole) document.documentElement.dataset.ghBrowserHole = "1";
       else delete document.documentElement.dataset.ghBrowserHole;
+      if (typeof syncAmbientAtmosphereState === "function") syncAmbientAtmosphereState();
     }
     if (nextHoleClip !== lastFramingHoleClip) {
       lastFramingHoleClip = nextHoleClip;
@@ -8556,6 +9383,7 @@ function buildInjectionScript(
     if (nextBgW !== lastFramingBgW) {
       lastFramingBgW = nextBgW;
       document.documentElement.style.setProperty("--gh-bg-w", nextBgW);
+      if (typeof resizeAmbientStage === "function") resizeAmbientStage();
     }
     if (nextBgPos !== lastFramingBgPos) {
       lastFramingBgPos = nextBgPos;
@@ -8586,6 +9414,7 @@ function buildInjectionScript(
       frameTimer = null;
       if (instanceDisposed || window.__ghSplashActive) return;
       updateBgFraming();
+      if (typeof syncAmbientAtmosphereState === "function") syncAmbientAtmosphereState();
       if (BG_ENABLED) ensureSidebarArtMounted();
     }, 80);
   }
@@ -10275,7 +11104,7 @@ function buildInjectionScript(
 
     const dimBtn = document.createElement("button");
     dimBtn.type = "button";
-    dimBtn.title = "切换背景亮度（极暗 / 偏暗 / 适中 / 较亮）";
+    dimBtn.title = "切换背景亮度（极暗 / 偏暗 / 适中 / 较亮）· 连点 5 下切换深夜陪伴模式";
     dimBtn.innerHTML =
       '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
     dimBtn.style.cssText =
@@ -11336,7 +12165,17 @@ function buildInjectionScript(
       "dim",
       '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
       () => {
-        fetch("http://127.0.0.1:${PORT}/api/bg-dim", { method: "POST" }).catch(() => {});
+        fetch("http://127.0.0.1:${PORT}/api/bg-dim", { method: "POST" })
+          .then((r) => r.json())
+          .then((d) => {
+            if (d?.midnightToggled) {
+              const txt = d.midnightMode
+                ? (sidebarLang === "en" ? "🌙 Midnight Companion ON" : "🌙 已开启深夜陪伴模式，柔和月光照亮桌面")
+                : (sidebarLang === "en" ? "✨ Exited Midnight Companion" : "✨ 已退出深夜陪伴模式");
+              showPeekBubble(txt, 2600);
+            }
+          })
+          .catch(() => {});
       }
     );
 
@@ -11557,11 +12396,20 @@ function buildInjectionScript(
             document.documentElement.dataset.ghPrism = p.prismOptics ? "1" : "0";
             if (!p.prismOptics && typeof clearPrismOpticsRuntime === "function") clearPrismOpticsRuntime();
           }
+          if (typeof p?.ambientFx === "boolean") {
+            document.documentElement.dataset.ghAmbient = p.ambientFx ? "1" : "0";
+            if (typeof syncAmbientAtmosphereState === "function") syncAmbientAtmosphereState();
+          }
+          if (typeof p?.midnightMode === "boolean") {
+            document.documentElement.dataset.ghMidnight = p.midnightMode ? "1" : "0";
+            if (typeof syncMidnightCompanionUi === "function") syncMidnightCompanionUi();
+          }
           if (typeof p?.language === "string") {
             sidebarLang = p.language;
             applySidebarI18n(document.getElementById(SIDEBAR_CTRL_ID));
             renderSidebarState(document.getElementById(SIDEBAR_CTRL_ID));
             applyComposerPeekI18n();
+            if (typeof syncMidnightCompanionUi === "function") syncMidnightCompanionUi();
             if (typeof syncCodexEffortSlider === "function") syncCodexEffortSlider();
           }
           if (typeof p?.splashMode === "string") {
@@ -14190,6 +15038,7 @@ function buildInjectionScript(
         bgVideo.play().catch(() => {});
       }
       updateBgFraming();
+      if (typeof syncAmbientAtmosphereState === "function") syncAmbientAtmosphereState();
       if (BG_ENABLED) ensureSidebarArtMounted();
       detectTaskState();
       triggerAutoQuotaBootCheck(900);
@@ -14251,6 +15100,14 @@ ${getSplashScriptSource()}
     if (frameTimer) clearTimeout(frameTimer);
     if (fxVeilTimer) clearTimeout(fxVeilTimer);
     if (specRaf) cancelAnimationFrame(specRaf);
+    if (ambientRaf) cancelAnimationFrame(ambientRaf);
+    document.removeEventListener("pointermove", onAmbientPointerMove);
+    document.removeEventListener("pointerdown", onAmbientPointerDown);
+    document.removeEventListener("visibilitychange", onAmbientVisibility);
+    window.removeEventListener("resize", onAmbientResize);
+    document.getElementById(ASTROLABE_ID)?.remove();
+    document.getElementById(AMBIENT_STAGE_ID)?.remove();
+    document.getElementById(MIDNIGHT_PILL_ID)?.remove();
     if (artRaf) cancelAnimationFrame(artRaf);
     clearSpecEl();
     clearInterval(frameInterval);
@@ -14369,6 +15226,8 @@ ${getSplashScriptSource()}
     delete document.documentElement.dataset.ghTexture;
     delete document.documentElement.dataset.ghSpecular;
     delete document.documentElement.dataset.ghPrism;
+    delete document.documentElement.dataset.ghAmbient;
+    delete document.documentElement.dataset.ghMidnight;
     delete document.documentElement.dataset.ghWorkState;
     delete document.documentElement.dataset.ghPetShadow;
     if (autoQuotaBootTimer) clearTimeout(autoQuotaBootTimer);
@@ -14842,6 +15701,8 @@ function getCachedInjectionScript(assetVersion, hasBgVideo, allowEmb) {
     currentPrefs.textureEnabled ? 1 : 0,
     currentPrefs.specularGlow ? 1 : 0,
     currentPrefs.prismOptics !== false ? 1 : 0,
+    currentPrefs.ambientFx !== false ? 1 : 0,
+    currentPrefs.midnightMode ? 1 : 0,
     currentPrefs.customWallpaper ? 1 : 0,
     currentPrefs.splashMode || "full",
     currentPrefs.codexEffortSlider !== false ? 1 : 0,
@@ -14866,7 +15727,9 @@ function getCachedInjectionScript(assetVersion, hasBgVideo, allowEmb) {
         currentPrefs.textureEnabled,
         currentPrefs.specularGlow,
         true,
-        currentPrefs.prismOptics !== false
+        currentPrefs.prismOptics !== false,
+        currentPrefs.ambientFx !== false,
+        Boolean(currentPrefs.midnightMode)
       );
       cachedScriptsByMode.embKey = sig;
     }
@@ -14883,7 +15746,9 @@ function getCachedInjectionScript(assetVersion, hasBgVideo, allowEmb) {
       currentPrefs.textureEnabled,
       currentPrefs.specularGlow,
       false,
-      currentPrefs.prismOptics !== false
+      currentPrefs.prismOptics !== false,
+      currentPrefs.ambientFx !== false,
+      Boolean(currentPrefs.midnightMode)
     );
     cachedScriptsByMode.natKey = sig;
   }

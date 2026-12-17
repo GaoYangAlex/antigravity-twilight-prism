@@ -162,6 +162,7 @@
     ["闪烁", "閃爍"],
     ["棱镜", "稜鏡"],
     ["游标", "游標"],
+    ["萤火", "螢火"],
   ];
 
   const S2T_MAP = {
@@ -362,6 +363,7 @@
       },
       wp: {
         presetLabel: "玻璃质感材质", textureLabel: "微晶磨砂纹理", specularLabel: "光标微光追踪", prismLabel: "棱镜光学动效",
+        ambientLabel: "星尘代码粒子", midnightLabel: "🌙 深夜陪伴模式",
         modeLabel: "壁纸模式", modeVideo: "4K 动态", modeImage: "2K 静态", modeOff: "原版",
         dimLabel: "背景亮度", blurLabel: "背景模糊", pickBtn: "导入本地视频/图片壁纸", refreshBtn: "刷新", activateNow: "立即激活",
         presets: { balcony: "夜窗", crystal: "晶曜", velvet: "丝绒", aurora: "极光" },
@@ -514,6 +516,8 @@
         dimToast: "背景亮度：{label}", texOn: "已开启微晶磨砂纹理", texOff: "已关闭磨砂纹理",
         specOn: "已开启光标微光追踪", specOff: "已关闭微光追踪",
         prismOn: "已开启暮蓝棱镜光学动效（边光/墨韵/游标）", prismOff: "已关闭棱镜光学动效",
+        ambientOn: "已开启星尘代码与流星粒子✨", ambientOff: "已关闭背景粒子动效",
+        midnightOn: "深夜陪伴模式已开启：灯光放柔、萤火轻舞，静静陪着你🌙", midnightOff: "已退出深夜陪伴模式，切回暮蓝棱镜视野✨",
         wpOff: "已还原原生外观", wpVideo: "已切换 4K 动态壁纸", wpImage: "已切换 2K 静态壁纸",
         langChanged: "已切换语言：{label}✦",
         welcomeBack: "哈基米回来啦~",
@@ -751,6 +755,7 @@
       },
       wp: {
         presetLabel: "Glass Material", textureLabel: "Frosted Micro-Grain", specularLabel: "Cursor Specular Glow", prismLabel: "Prism Optical FX",
+        ambientLabel: "Code & Stardust FX", midnightLabel: "🌙 Midnight Companion",
         modeLabel: "Wallpaper Mode", modeVideo: "4K Video", modeImage: "2K Image", modeOff: "Native",
         dimLabel: "Dimmer", blurLabel: "Blur", pickBtn: "Import Local Video/Image Wallpaper", refreshBtn: "Reload", activateNow: "Activate",
         presets: { balcony: "Balcony", crystal: "Crystal", velvet: "Velvet", aurora: "Aurora" },
@@ -903,6 +908,8 @@
         dimToast: "Brightness: {label}", texOn: "Micro-grain texture ON", texOff: "Micro-grain texture OFF",
         specOn: "Cursor glow tracking ON", specOff: "Cursor glow tracking OFF",
         prismOn: "Twilight Prism optics ON (rim, ink & caret)", prismOff: "Prism optical FX OFF",
+        ambientOn: "Living code & stardust atmosphere ON✨", ambientOff: "Ambient particle FX OFF",
+        midnightOn: "Midnight Companion ON: soft moonlit fireflies & calm glow🌙", midnightOff: "Exited Midnight Companion mode✨",
         wpOff: "Restored native look", wpVideo: "Switched to 4K Video backdrop", wpImage: "Switched to 2K Static backdrop",
         langChanged: "Language: {label}✦",
         welcomeBack: "Hakimi is back~",
@@ -1140,6 +1147,7 @@
       },
       wp: {
         presetLabel: "ガラス質感", textureLabel: "フロスト粒子感", specularLabel: "カーソル光追従", prismLabel: "プリズム光学演出",
+        ambientLabel: "星屑＆コード粒子", midnightLabel: "🌙 深夜おやすみ同伴",
         modeLabel: "壁紙モード", modeVideo: "4K 動画", modeImage: "2K 静止画", modeOff: "標準",
         dimLabel: "背景の暗さ", blurLabel: "背景ぼかし", pickBtn: "動画/画像ファイルを読み込む", refreshBtn: "再読込", activateNow: "今すぐ有効化",
         presets: { balcony: "夜窓", crystal: "クリスタル", velvet: "ベルベット", aurora: "オーロラ" },
@@ -1292,6 +1300,8 @@
         dimToast: "背景明るさ：{label}", texOn: "フロスト粒子感をオンにしました", texOff: "フロスト粒子感をオフにしました",
         specOn: "カーソル光追従をオンにしました", specOff: "カーソル光追従をオフにしました",
         prismOn: "プリズム光学演出をオンにしました", prismOff: "プリズム光学演出をオフにしました",
+        ambientOn: "星屑・コード粒子演出をオンにしました✨", ambientOff: "背景粒子演出をオフにしました",
+        midnightOn: "深夜同伴モード開始：やさしい月明かりと蛍の光でそばにいます🌙", midnightOff: "深夜同伴モードを終了しました✨",
         wpOff: "標準外観に戻しました", wpVideo: "4K 動画壁紙に切替", wpImage: "2K 静止画壁紙に切替",
         langChanged: "言語を {label} に切り替えました✦",
         welcomeBack: "ハキミ、ただいま戻りました~",
@@ -1529,6 +1539,7 @@
       },
       wp: {
         presetLabel: "글래스 질감", textureLabel: "프로스트 질감", specularLabel: "커서 광택 추적", prismLabel: "프리즘 광학 효과",
+        ambientLabel: "별빛 코드 파티클", midnightLabel: "🌙 심야 동반 모드",
         modeLabel: "배경화면 모드", modeVideo: "4K 영상", modeImage: "2K 이미지", modeOff: "기본",
         dimLabel: "배경 밝기", blurLabel: "배경 흐림", pickBtn: "로컬 영상/이미지 불러오기", refreshBtn: "새로고침", activateNow: "지금 켜기",
         presets: { balcony: "밤창", crystal: "크리스탈", velvet: "벨벳", aurora: "오로라" },
@@ -1681,6 +1692,8 @@
         dimToast: "배경 밝기: {label}", texOn: "프로스트 질감 켜짐", texOff: "프로스트 질감 꺼짐",
         specOn: "커서 광택 추적 켜짐", specOff: "커서 광택 추적 꺼짐",
         prismOn: "프리즘 광학 효과 켜짐", prismOff: "프리즘 광학 효과 꺼짐",
+        ambientOn: "별빛 코드·유성 파티클 켜짐✨", ambientOff: "배경 파티클 효과 꺼짐",
+        midnightOn: "심야 동반 모드 시작: 부드러운 달빛과 반딧불로 곁에 있을게요🌙", midnightOff: "심야 동반 모드 종료✨",
         wpOff: "기본 테마로 복원됨", wpVideo: "4K 영상 배경으로 전환", wpImage: "2K 이미지 배경으로 전환",
         langChanged: "언어 변경: {label}✦",
         welcomeBack: "하키미가 돌아왔어요~",

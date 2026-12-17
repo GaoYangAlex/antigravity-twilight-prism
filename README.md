@@ -4,6 +4,9 @@
 
 ### 本版本核心结合与新增特性
 - **暮蓝夜窗（Twilight Balcony）静谧视觉与轻量化循环**：以经典阳台夜景为氛围锚点，经 `codex-cli` 内建 **GPT Image（`image_gen`）** 重绘为左暗右明、低视觉干扰的 `2K` 静谧壁纸（[`themes/custom/bg.jpg`](themes/custom/bg.jpg)），人物重塑为半披肩侧麻花辫、金丝圆框阅读眼镜、铜釉四芒星盘发夹与午夜蓝针织开衫穿搭；同步导出 `2.1 MB` `14s` 平滑循环环境视频 [`themes/custom/bg.mp4`](themes/custom/bg.mp4)，并保留经典原始壁纸备份 [`themes/custom/bg-balcony-classic.jpg`](themes/custom/bg-balcony-classic.jpg)。
+- **暮蓝星尘代码粒子舞台（`ambientFx`）与统一 5 连击深夜陪伴模式（`midnightMode`）**：
+  - **动态粒子与代码星轨层（`#gh-prism-astrolabe` + `#gh-prism-stage`）**：渲染在背景模糊/调暗层之上、`#root` 之下的 `60fps` 高清 2D 舞台（失焦/隐藏自动归零 `0fps`，自动让位分屏浏览器窗口），包含双层缓转星盘、14 组漂浮代码丝（`async fn`、`const λ`、`gl_FragColor` 等）、四角星芒、柔光散景、晚霞花瓣、随机彗星流星、输入框星火以及鼠标拖尾星尘与点击波纹；
+  - **全端统一连点 5 下深夜陪伴模式**：无论点击侧边栏月亮亮度按钮、输入框趴猫头顶月亮球、桌面桌宠还是快捷面板亮度条，连续点击 **5 下**即可切换 **🌙 深夜陪伴模式（`midnightMode`）**（触发午夜弦月、暖金萤火虫、温柔晚风节奏与右上角一键退出徽章）。
 - **克制柔和的第四档玻璃材质「暮蓝夜窗（`balcony`）」**：保留 7 层物理纹理与磨砂底板架构，收敛高饱和霓虹角晕与呼吸闪烁，设为默认材质（仍可随时切回 `Crystal / Velvet / Aurora`）。
 - **Clean-Room 暮蓝棱镜光学套件（可在快捷面板壁纸页「棱镜光学动效 / Prism Optical FX」一键开关 `prismOptics`）**：
   - **光标追随棱镜边光（`--gh-rim-x/y`）**：在 `.surface-composer` 与用户气泡外框 `.agy-user-bubble-frame` 叠加随鼠标追踪的冷蓝 / 暮金边角光学折射高光，悬浮代码块与卡片时呈现细腻顶边冷暖折射；
