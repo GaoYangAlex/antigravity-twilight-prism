@@ -51,7 +51,13 @@ function run() {
 
   // Hydrate prefs synchronously on Frame 0 so pet opens at exact saved size/binding (zero flash)
   var ORB_SIZE = 76;
-  var initialPrefs = { sizePx: 240, boundToAgy: false, petVisible: true, petDockMode: "desktop", orbPosMac: null };
+  var initialPrefs = { sizePx: 240, boundToAgy: false, petVisible: true, petDockMode: "desktop", orbPosMac: null, gpuAcceleration: true };
+  var rawGpuEnvObj = envDict ? envDict.objectForKey("HAKIMI_GPU_ACCEL") : null;
+  if (rawGpuEnvObj) {
+    var rawGpuEnv = String(ObjC.unwrap(rawGpuEnvObj)).trim();
+    if (rawGpuEnv === "0") initialPrefs.gpuAcceleration = false;
+    else if (rawGpuEnv === "1") initialPrefs.gpuAcceleration = true;
+  }
   var prefsPathStr = String(ObjC.unwrap($.NSString.stringWithString("~/.agent-theme/gemini-loop/prefs.json").stringByExpandingTildeInPath));
   var lastPrefsMtimeSec = 0;
   var lastPopOutTs = Date.now();
@@ -74,6 +80,7 @@ function run() {
       }
       if (parsed && typeof parsed.boundToAgy === "boolean") initialPrefs.boundToAgy = parsed.boundToAgy;
       if (parsed && typeof parsed.petVisible === "boolean") initialPrefs.petVisible = parsed.petVisible;
+      if (parsed && typeof parsed.gpuAcceleration === "boolean") initialPrefs.gpuAcceleration = parsed.gpuAcceleration;
       if (parsed && parsed.petDockMode === "composer") initialPrefs.petDockMode = "composer";
       if (parsed && parsed.popOutAt && typeof parsed.popOutAt.ts === "number") {
         lastPopOutTs = parsed.popOutAt.ts;
@@ -148,12 +155,72 @@ function run() {
     true
   );
 
-  var isPetVisible = initialPrefs.petVisible && initialPrefs.petDockMode !== "composer";
+  var cdpConnected = false;
+  var cdpStateKnown = false;
+  var petEnabledOverall = Boolean(initialPrefs.petVisible);
+  var currentDockMode = initialPrefs.petDockMode === "composer" ? "composer" : "desktop";
+  function isComposerPerchActive() {
+    if (currentDockMode !== "composer") return false;
+    if (cdpStateKnown) return cdpConnected;
+    return Boolean(findAntigravityApp());
+  }
+  function shouldFloatOnDesktop() {
+    return petEnabledOverall && !isComposerPerchActive();
+  }
+  var isPetVisible = shouldFloatOnDesktop();
   var boundToAgy = initialPrefs.boundToAgy;
   var isOrbMode = false;
   var isPanelOpen = false;
   var isShowingOnScreen = false;
+  var petWebReady = false;
+  var panelWebReady = false;
+  var lastWebReloadAt = 0;
+
+  function isCompanionReadySync() {
+    try {
+      var url = $.NSURL.URLWithString(companionOrigin + "/health");
+      var req = $.NSURLRequest.requestWithURLCachePolicyTimeoutInterval(
+        url,
+        $.NSURLRequestReloadIgnoringLocalCacheData,
+        0.35
+      );
+      var data = $.NSURLConnection.sendSynchronousRequestReturningResponseError(req, null, null);
+      return Boolean(data && data.length > 0);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function ensurePetWebViewsLoaded() {
+    if (petWebReady && panelWebReady) return;
+    var nowMs = Date.now();
+    if (nowMs - lastWebReloadAt < 1800) return;
+    lastWebReloadAt = nowMs;
+    if (!isCompanionReadySync()) return;
+    var bust = String(nowMs);
+    try {
+      if (!petWebReady && wv) {
+        wv.loadRequest(
+          $.NSURLRequest.requestWithURLCachePolicyTimeoutInterval(
+            $.NSURL.URLWithString(companionOrigin + "/pet-window.html?t=" + bust),
+            1,
+            15
+          )
+        );
+      }
+      if (!panelWebReady && panelWv) {
+        panelWv.loadRequest(
+          $.NSURLRequest.requestWithURLCachePolicyTimeoutInterval(
+            $.NSURL.URLWithString(companionOrigin + "/pet-window.html?view=panel&t=" + bust),
+            1,
+            15
+          )
+        );
+      }
+    } catch (e) {}
+  }
   var soundsDirPath = String(ObjC.unwrap($.NSString.stringWithString("~/.agent-theme/gemini-loop/sounds").stringByExpandingTildeInPath));
+  var nativeFileDataCache = {};
   var nativeWavDataCache = {};
   var nativeWavCacheKeys = [];
   var nativeActiveSounds = [];
@@ -172,7 +239,7 @@ function run() {
           try { if (nativeActiveSounds[i].isPlaying) alive.push(nativeActiveSounds[i]); } catch (e) {}
         }
         alive.push(snd);
-        if (alive.length > 12) alive = alive.slice(alive.length - 12);
+        if (alive.length > 16) alive = alive.slice(alive.length - 16);
         nativeActiveSounds = alive;
       }
       return ok;
@@ -180,26 +247,25 @@ function run() {
       return false;
     }
   }
-  function cacheNativeSoundData(key, nsData) {
+  function cacheNativeSynthData(key, nsData) {
     if (!key || !nsData) return;
     if (!nativeWavDataCache[key]) {
       nativeWavCacheKeys.push(key);
-      if (nativeWavCacheKeys.length > 48) {
+      if (nativeWavCacheKeys.length > 192) {
         var oldK = nativeWavCacheKeys.shift();
-        if (oldK && oldK.indexOf("file:") !== 0) delete nativeWavDataCache[oldK];
+        if (oldK) delete nativeWavDataCache[oldK];
       }
     }
     nativeWavDataCache[key] = nsData;
   }
   function playNativeSoundFile(name, vol) {
     if (!name || !/^[a-z0-9_]+$/.test(name)) return false;
-    var key = "file:" + name;
-    var cached = nativeWavDataCache[key];
+    var cached = nativeFileDataCache[name];
     if (!cached) {
       var fullPath = soundsDirPath + "/" + name + ".wav";
       cached = $.NSData.dataWithContentsOfFile(fullPath);
       if (!cached) return false;
-      cacheNativeSoundData(key, cached);
+      nativeFileDataCache[name] = cached;
     }
     return playNativeSoundData(cached, vol);
   }
@@ -209,7 +275,7 @@ function run() {
     if (!data && b64 && typeof b64 === "string" && b64.length < 1800000) {
       try {
         data = $.NSData.alloc.initWithBase64EncodedStringOptions(b64, 0);
-        if (data && cacheKey) cacheNativeSoundData(cacheKey, data);
+        if (data && cacheKey) cacheNativeSynthData(cacheKey, data);
       } catch (e) {
         data = null;
       }
@@ -235,11 +301,18 @@ function run() {
   var sideDockLastTickMs = 0;
   var dragMagnetEdge = ""; // "" | "left" | "right"
 
+  var currentGpuAccel = initialPrefs.gpuAcceleration !== false;
   // Persistent JXA block callback prevents ObjC bridge TypeError crash when WebKit finishes evaluateJavaScript
   var noopJsEvalHandler = function (_res, _err) {};
   function evalPetJs(code) {
     try {
       if (wv) wv.evaluateJavaScriptCompletionHandler(code, noopJsEvalHandler);
+    } catch (e) {}
+  }
+  function evalAllPetJs(code) {
+    evalPetJs(code);
+    try {
+      if (panelWv) panelWv.evaluateJavaScriptCompletionHandler(code, noopJsEvalHandler);
     } catch (e) {}
   }
 
@@ -358,6 +431,10 @@ function run() {
   var probeHitPending = false;
   var probeHitLastAt = 0;
   var probeHitLastSent = 0;
+  var probeHitStaticMiss = false;
+  var lastMotionMx = -99999;
+  var lastMotionMy = -99999;
+  var lastMotionMoveMs = 0;
   var dragMouseStartX = 0;
   var dragMouseStartY = 0;
   var dragWinStartX = 0;
@@ -492,7 +569,7 @@ function run() {
 
   function computeAppKitComposerSnapZone() {
     try {
-      if (Date.now() < composerSnapCooldownUntil) return null;
+      if (!cdpConnected || Date.now() < composerSnapCooldownUntil) return null;
       if (
         !composerRectData ||
         composerRectData.visible === false ||
@@ -619,8 +696,9 @@ function run() {
       var raw = (res === undefined || res === null) ? null : ((typeof res === "number" || typeof res === "string") ? res : ObjC.unwrap(res));
       if (raw === undefined || raw === null) return;
       var v = Number(raw);
-      if (v === 1 || v === 0) {
-        setWinIgnoresMouse(v === 0);
+      if (v === 1 || v === 0 || v === 2) {
+        probeHitStaticMiss = (v === 2);
+        setWinIgnoresMouse(v !== 1);
       }
     } catch (e) {}
   };
@@ -694,7 +772,7 @@ function run() {
     nativeDragging = false;
     strollSubX = null;
     strollSubY = null;
-    var didSnapComposer = Boolean(dragNearComposer && dragSnapZone && !isOrbMode);
+    var didSnapComposer = Boolean(cdpConnected && dragNearComposer && dragSnapZone && !isOrbMode);
     var snapPct = dragSnapRelPct;
     dragSnapZone = null;
     dragNearComposer = false;
@@ -798,17 +876,20 @@ function run() {
   function fastMotionTick() {
     try {
       if (!isShowingOnScreen) return;
-      if (isPanelOpen) {
-        var pm = $.NSEvent.mouseLocation;
-        syncPanelHitTestAtPoint(pm.x, pm.y);
+      var m = $.NSEvent.mouseLocation;
+      if (m.x !== lastMotionMx || m.y !== lastMotionMy) {
+        lastMotionMx = m.x;
+        lastMotionMy = m.y;
+        lastMotionMoveMs = Date.now();
       }
+      if (isPanelOpen) syncPanelHitTestAtPoint(m.x, m.y);
       if (dragArmed && !nativeDragging) {
         setWinIgnoresMouse(false);
         var armBtns = Number($.NSEvent.pressedMouseButtons) || 0;
         if ((armBtns & 1) === 0) {
           dragArmed = false;
         } else {
-          var am = $.NSEvent.mouseLocation;
+          var am = m;
           var armDist = Math.hypot(am.x - dragArmMouseX, am.y - dragArmMouseY);
           if (armDist >= 4.5) {
             beginNativeDrag(am, dragArmHasGrab, dragArmGrabX, dragArmGrabY, true);
@@ -819,7 +900,7 @@ function run() {
       }
       if (!nativeDragging && !nativeStrolling && !landCoastActive && !sideDockAnimActive) {
         if (isOrbMode) {
-          var om = $.NSEvent.mouseLocation;
+          var om = m;
           var ofr = win.frame;
           var oxRel = (om.x - ofr.origin.x) - (ORB_SIZE * 0.5);
           var oyRel = (om.y - ofr.origin.y) - (ORB_SIZE * 0.5);
@@ -832,7 +913,7 @@ function run() {
           var nowWandMs = Date.now();
           if (nowWandMs - lastWandTickMs < 16) return;
           lastWandTickMs = nowWandMs;
-          var wm = $.NSEvent.mouseLocation;
+          var wm = m;
           var wf = win.frame;
           var wx = wm.x - wf.origin.x;
           var wy = (wf.origin.y + wf.size.height) - wm.y;
@@ -867,7 +948,6 @@ function run() {
           return;
         }
       }
-      var m = $.NSEvent.mouseLocation;
       var f = win.frame;
 
       if (nativeDragging) {
@@ -1109,8 +1189,8 @@ function run() {
         }
       }
 
-      // 120Hz frame-rate-independent 2D native stroll with 4-border bounce (zero per-frame WebKit IPC)
-      if (nativeStrolling && !isOrbMode && !sideDockEdge) {
+      // 120Hz frame-rate-independent 2D native stroll with 4-border bounce (paused while settings panel is open)
+      if (nativeStrolling && !isPanelOpen && !isOrbMode && !sideDockEdge) {
         var nowStroll = Date.now();
         var dtSec =
           lastStrollTickMs > 0
@@ -1204,6 +1284,9 @@ function run() {
         if (wasInsideWin) {
           wasInsideWin = false;
           probeHitPending = false;
+          probeHitStaticMiss = false;
+          lastProbeMx = -99999;
+          lastProbeMy = -99999;
           evalPetJs("window.__petNativeLeave && window.__petNativeLeave();");
         }
         return;
@@ -1212,19 +1295,26 @@ function run() {
       var relTopY = (f.origin.y + f.size.height) - m.y;
       var syncFirstEntry = !wasInsideWin;
       wasInsideWin = true;
+      var nowProbeMs = Date.now();
+      if (!syncFirstEntry && !nativeStrolling && relTopX === lastProbeMx && relTopY === lastProbeMy &&
+          nowProbeMs - probeHitLastSent < 80) return;
+      var stationaryProbeGap = probeHitStaticMiss ? 1200 : (lastIgnoresMouse ? 260 : 520);
+      if (!syncFirstEntry && !nativeStrolling && relTopX === lastProbeMx && relTopY === lastProbeMy &&
+          nowProbeMs - probeHitLastSent < stationaryProbeGap) return;
       var syncHit = checkSyncAlphaMask(relTopX, relTopY, f.size.width, f.size.height);
       if (syncFirstEntry) {
         setWinIgnoresMouse(!syncHit);
       } else if (lastIgnoresMouse && syncHit) {
         setWinIgnoresMouse(false);
       }
-      var nowProbeMs = Date.now();
       if (probeHitPending && nowProbeMs - probeHitLastSent > 320) {
         probeHitPending = false;
       }
       if (!probeHitPending && nowProbeMs - probeHitLastAt >= 18) {
         probeHitLastAt = nowProbeMs;
         probeHitLastSent = nowProbeMs;
+        lastProbeMx = relTopX;
+        lastProbeMy = relTopY;
         probeHitPending = true;
         try {
           if (wv) {
@@ -1253,8 +1343,18 @@ function run() {
     return $.NSScreen.mainScreen.frame.size.height;
   }
 
+  var lastProbeMx = -99999;
+  var lastProbeMy = -99999;
+  var cachedAgyApp = null;
+  var cachedAgyAppAt = 0;
+
   function findAntigravityApp() {
     try {
+      var nowA = Date.now();
+      if (cachedAgyApp && nowA - cachedAgyAppAt < 3000) {
+        if (!cachedAgyApp.isTerminated) return cachedAgyApp;
+      }
+      cachedAgyAppAt = nowA;
       var apps = $.NSWorkspace.sharedWorkspace.runningApplications;
       var count = apps.count;
       var fallback = null;
@@ -1264,11 +1364,12 @@ function run() {
         var urlObj = a.bundleURL;
         var pathStr = urlObj && urlObj.path ? String(ObjC.unwrap(urlObj.path)) : "";
         if (pathStr.indexOf("/Contents/Frameworks/") !== -1 || name.indexOf("Helper") !== -1) continue;
-        if (name === "Antigravity") return a;
+        if (name === "Antigravity") { cachedAgyApp = a; return a; }
         if (!fallback && (pathStr.slice(-16) === "/Antigravity.app" || pathStr.slice(-17) === "/Antigravity.app/")) {
           fallback = a;
         }
       }
+      cachedAgyApp = fallback || null;
       if (fallback) return fallback;
     } catch (e) {}
     return null;
@@ -1334,6 +1435,8 @@ function run() {
     var next = Boolean(open);
     if (isOrbMode) next = false;
     isPanelOpen = next;
+    lastStrollTickMs = isPanelOpen ? 0 : Date.now();
+    evalPetJs("window.__petPanelOpenChanged && window.__petPanelOpenChanged(" + (isPanelOpen ? "true" : "false") + ");");
     postCompanion("/api/panel-state", { open: isPanelOpen });
     if (isPanelOpen) {
       setPanelIgnoresMouse(false);
@@ -1456,6 +1559,29 @@ function run() {
     }
   }
 
+  function applyCdpConnectionState(connected) {
+    var next = Boolean(connected);
+    var changed = !cdpStateKnown || cdpConnected !== next;
+    cdpStateKnown = true;
+    cdpConnected = next;
+    if (!cdpConnected) {
+      composerRectData = null;
+      cachedAgyTopRect = null;
+      dragSnapZone = null;
+      if (dragNearComposer) {
+        dragNearComposer = false;
+        evalPetJs("window.__petSetSnapPreview && window.__petSetSnapPreview(false);");
+      }
+    }
+    if (changed) {
+      var nextFloat = shouldFloatOnDesktop();
+      var wantOrb = !nextFloat && !petEnabledOverall && !cdpConnected;
+      if (nextFloat !== isPetVisible || wantOrb !== isOrbMode) {
+        applyVisibility(nextFloat, wantOrb, false);
+      }
+    }
+  }
+
   function syncPrefsFileState() {
     try {
       var fm = $.NSFileManager.defaultManager;
@@ -1463,19 +1589,23 @@ function run() {
       if (!attrs) return;
       var mdate = attrs.objectForKey($.NSFileModificationDate);
       var mSec = mdate ? (Number(mdate.timeIntervalSince1970) || 0) : 0;
-      if (mSec <= lastPrefsMtimeSec) return;
-      lastPrefsMtimeSec = mSec;
+      if (mSec === lastPrefsMtimeSec) return;
       var raw = $.NSString.stringWithContentsOfFileEncodingError(prefsPathStr, $.NSUTF8StringEncoding, null);
       if (!raw) return;
       var p = JSON.parse(String(ObjC.unwrap(raw)));
       if (!p || typeof p !== "object") return;
+      lastPrefsMtimeSec = mSec;
       if (typeof p.boundToAgy === "boolean") {
         boundToAgy = p.boundToAgy;
         if (!boundToAgy) clearSideDock();
       }
-      var overallVis = typeof p.petVisible === "boolean" ? p.petVisible : true;
-      var dockMode = p.petDockMode === "composer" ? "composer" : "desktop";
-      var shouldFloat = overallVis && dockMode !== "composer";
+      if (typeof p.gpuAcceleration === "boolean" && p.gpuAcceleration !== currentGpuAccel) {
+        currentGpuAccel = p.gpuAcceleration;
+        evalAllPetJs("window.__petSetGpuAccel && window.__petSetGpuAccel(" + (currentGpuAccel ? "true" : "false") + ");");
+      }
+      petEnabledOverall = typeof p.petVisible === "boolean" ? p.petVisible : true;
+      currentDockMode = p.petDockMode === "composer" ? "composer" : "desktop";
+      var shouldFloat = shouldFloatOnDesktop();
       var pop = p.popOutAt && typeof p.popOutAt === "object" ? p.popOutAt : null;
       var isFreshPop = Boolean(pop && typeof pop.ts === "number" && pop.ts > lastPopOutTs && (Date.now() - pop.ts) < 5000);
       if (isFreshPop) {
@@ -1501,8 +1631,9 @@ function run() {
         }
         return;
       }
-      if (shouldFloat !== isPetVisible) {
-        applyVisibility(shouldFloat, false, shouldFloat);
+      var wantOrb = !shouldFloat && !petEnabledOverall && (cdpStateKnown && !cdpConnected);
+      if (shouldFloat !== isPetVisible || wantOrb !== isOrbMode) {
+        applyVisibility(shouldFloat, wantOrb, shouldFloat);
       }
     } catch (e) {}
   }
@@ -1511,6 +1642,7 @@ function run() {
     try {
       // Never run CGWindowListCopyWindowInfo / findAntigravityApp mid-drag (prevents 10-60ms native drag hitches!)
       if (nativeDragging) return;
+      ensurePetWebViewsLoaded();
       syncPrefsFileState();
       if (isShowingOnScreen && !nativeStrolling && !landCoastActive) {
         ensurePetOnScreen();
@@ -1625,6 +1757,15 @@ function run() {
             var body = message.body;
             if (!body) return;
             var type = String(ObjC.unwrap(body.objectForKey("type")));
+            if (type === "webReady") {
+              var readyView = String(ObjC.unwrap(body.objectForKey("view")) || "");
+              if (readyView === "panel") panelWebReady = true;
+              else petWebReady = true;
+              return;
+            }
+            if (type === "alphaMask" || type === "setSize" || type === "setBound" || type === "composerRect" || type === "agyRect") {
+              petWebReady = true;
+            }
             if (type === "dragArm") {
               if (nativeDragging) return;
               if (((Number($.NSEvent.pressedMouseButtons) || 0) & 1) === 0) {
@@ -1731,7 +1872,7 @@ function run() {
               var stActive = Boolean(ObjC.unwrap(body.objectForKey("active")));
               var stVx = Number(ObjC.unwrap(body.objectForKey("vx"))) || 0;
               var stVy = Number(ObjC.unwrap(body.objectForKey("vy"))) || 0;
-              if (stActive && !isOrbMode && !nativeDragging && !sideDockEdge && (Math.abs(stVx) > 0.1 || Math.abs(stVy) > 0.1)) {
+              if (stActive && !isPanelOpen && !isOrbMode && !nativeDragging && !sideDockEdge && (Math.abs(stVx) > 0.1 || Math.abs(stVy) > 0.1)) {
                 nativeStrolling = true;
                 nativeStrollVx = stVx;
                 nativeStrollVy = stVy;
@@ -1777,7 +1918,7 @@ function run() {
                 }
               }
             } else if (type === "strollStep") {
-              if (isOrbMode || nativeDragging || sideDockEdge) return;
+              if (isPanelOpen || isOrbMode || nativeDragging || sideDockEdge) return;
               var sdx = Number(ObjC.unwrap(body.objectForKey("dx"))) || 0;
               var sdy = Number(ObjC.unwrap(body.objectForKey("dy"))) || 0;
               var sf = win.frame;
@@ -1878,15 +2019,36 @@ function run() {
               if (agyApp) {
                 agyApp.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
               }
+            } else if (type === "cdpStatus") {
+              var cdpFlag = false;
+              try { cdpFlag = Boolean(ObjC.unwrap(body.objectForKey("connected"))); } catch (e) {}
+              applyCdpConnectionState(cdpFlag);
             } else if (type === "hide") {
               var useOrb = false;
               try { useOrb = Boolean(ObjC.unwrap(body.objectForKey("orb"))); } catch (e) {}
+              try {
+                var dmH = ObjC.unwrap(body.objectForKey("dockMode"));
+                if (dmH === "composer" || dmH === "desktop") currentDockMode = dmH;
+              } catch (e) {}
+              try {
+                var ovH = ObjC.unwrap(body.objectForKey("overallVisible"));
+                if (typeof ovH === "boolean") petEnabledOverall = ovH;
+              } catch (e) {}
               applyVisibility(false, useOrb, false);
             } else if (type === "show") {
               var withEntrance = false;
               try { withEntrance = Boolean(ObjC.unwrap(body.objectForKey("entrance"))); } catch (e) {}
+              try {
+                var dmS = ObjC.unwrap(body.objectForKey("dockMode"));
+                if (dmS === "composer" || dmS === "desktop") currentDockMode = dmS;
+              } catch (e) {}
+              try {
+                var ovS = ObjC.unwrap(body.objectForKey("overallVisible"));
+                if (typeof ovS === "boolean") petEnabledOverall = ovS;
+              } catch (e) {}
               applyVisibility(true, false, withEntrance);
             } else if (type === "close") {
+              petEnabledOverall = false;
               var closeOrb = false;
               try { closeOrb = Boolean(ObjC.unwrap(body.objectForKey("orb"))); } catch (e) {}
               applyVisibility(false, closeOrb, false);
@@ -1908,7 +2070,7 @@ function run() {
             } else if (type === "quit") {
               try {
                 applyVisibility(false, false, false);
-                postCompanionJsonSync("/api/pet-toggle", { visible: false }, 0.65);
+                postCompanionJsonSync("/api/pet-toggle", { visible: false, quitHost: true }, 0.65);
               } catch (e) {}
               app.terminate(null);
             }
@@ -1927,6 +2089,7 @@ function run() {
   cfgPet.userContentController.addScriptMessageHandlerName(handler, "pet");
   var wv = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, initDims.w, initDims.h), cfgPet);
   wv.setValueForKey(false, "drawsBackground");
+  if (initialPrefs.gpuAcceleration !== false) { try { wv.setWantsLayer(true); } catch (e) {} }
   win.setContentView(wv);
   var bootBust = String(Date.now());
   wv.loadRequest(
@@ -1942,6 +2105,7 @@ function run() {
   cfgPanel.userContentController.addScriptMessageHandlerName(handler, "pet");
   var panelWv = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, PANEL_W, PANEL_H), cfgPanel);
   panelWv.setValueForKey(false, "drawsBackground");
+  if (initialPrefs.gpuAcceleration !== false) { try { panelWv.setWantsLayer(true); } catch (e) {} }
   panelWin.setContentView(panelWv);
   panelWv.loadRequest(
     $.NSURLRequest.requestWithURLCachePolicyTimeoutInterval(
@@ -1950,6 +2114,42 @@ function run() {
       15
     )
   );
+  lastWebReloadAt = Date.now();
+
+  // macOS display sleep / lock / power sleep suspension (parity with Windows SessionSwitch/PowerMode)
+  var hostPowerSuspended = false;
+  function setMacPowerSuspended(suspended) {
+    var next = Boolean(suspended);
+    if (hostPowerSuspended === next) return;
+    hostPowerSuspended = next;
+    evalPetJs("if(typeof window.__petSetHostSuspended==='function'){window.__petSetHostSuspended(" + (next ? "true" : "false") + ");}");
+    updateMotionTimer();
+  }
+  ObjC.registerSubclass({
+    name: "PetPowerObserver",
+    superclass: "NSObject",
+    methods: {
+      "onSleep:": {
+        types: ["void", ["id"]],
+        implementation: function (_n) { setMacPowerSuspended(true); }
+      },
+      "onWake:": {
+        types: ["void", ["id"]],
+        implementation: function (_n) { setMacPowerSuspended(false); }
+      }
+    }
+  });
+  var powerObserver = null;
+  try {
+    powerObserver = $.PetPowerObserver.alloc.init;
+    var wsNc = $.NSWorkspace.sharedWorkspace.notificationCenter;
+    wsNc.addObserverSelectorNameObject(powerObserver, "onSleep:", $.NSWorkspaceWillSleepNotification, null);
+    wsNc.addObserverSelectorNameObject(powerObserver, "onSleep:", $.NSWorkspaceScreensDidSleepNotification, null);
+    wsNc.addObserverSelectorNameObject(powerObserver, "onSleep:", $.NSWorkspaceSessionDidResignActiveNotification, null);
+    wsNc.addObserverSelectorNameObject(powerObserver, "onWake:", $.NSWorkspaceDidWakeNotification, null);
+    wsNc.addObserverSelectorNameObject(powerObserver, "onWake:", $.NSWorkspaceScreensDidWakeNotification, null);
+    wsNc.addObserverSelectorNameObject(powerObserver, "onWake:", $.NSWorkspaceSessionDidBecomeActiveNotification, null);
+  } catch (e) {}
 
   ObjC.registerSubclass({
     name: "PetTimerTarget",
@@ -1959,12 +2159,14 @@ function run() {
         types: ["void", ["id"]],
         implementation: function (_timer) {
           syncBindingTick();
+          updateMotionTimer();
         }
       },
       "onFastTick:": {
         types: ["void", ["id"]],
         implementation: function (_timer) {
           fastMotionTick();
+          updateMotionTimer();
         }
       }
     }
@@ -1972,22 +2174,38 @@ function run() {
 
   var timerTarget = $.PetTimerTarget.alloc.init;
   var bindTimer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(
-    0.15,
+    0.35,
     timerTarget,
     "onTick:",
     null,
     true
   );
-  var fastTimer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(
-    0.008,
-    timerTarget,
-    "onFastTick:",
-    null,
-    true
-  );
   var mainLoop = $.NSRunLoop.currentRunLoop;
   mainLoop.addTimerForMode(bindTimer, $.NSRunLoopCommonModes);
-  mainLoop.addTimerForMode(fastTimer, $.NSRunLoopCommonModes);
+  var fastTimer = null;
+  var motionPeriod = 0;
+  function updateMotionTimer() {
+    if ((!isShowingOnScreen && !isPanelOpen) || hostPowerSuspended) {
+      if (fastTimer) {
+        fastTimer.invalidate;
+        fastTimer = null;
+      }
+      motionPeriod = 0;
+      return;
+    }
+    var cursorMovingInside = wasInsideWin && (Date.now() - lastMotionMoveMs < 240);
+    var active = nativeDragging || dragArmed || nativeStrolling || landCoastActive ||
+      sideDockAnimActive || cursorMovingInside || wandActive || isPanelOpen;
+    var next = active ? 0.012 : 0.033;
+    if (motionPeriod === next && fastTimer) return;
+    var timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(
+      next, timerTarget, "onFastTick:", null, true
+    );
+    mainLoop.addTimerForMode(timer, $.NSRunLoopCommonModes);
+    if (fastTimer) fastTimer.invalidate;
+    fastTimer = timer;
+    motionPeriod = next;
+  }
 
   if (isPetVisible) {
     win.orderFrontRegardless;
@@ -1998,5 +2216,6 @@ function run() {
   }
   panelWin.orderOut(null);
   syncBindingTick();
+  updateMotionTimer();
   app.run;
 }

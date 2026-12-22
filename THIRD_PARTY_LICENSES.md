@@ -7,7 +7,7 @@ This project builds upon and includes converted sprite-sheet derivatives of open
 ## 0. antigravity-hakimi-theme (Base Architecture, 7-Layer Glass Engine & Cross-Platform Pet Host)
 - **Repository**: https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme
 - **License**: MIT License
-- **Usage**: Primary upstream fork base (`v11.06`), providing the `loop-companion.mjs` CDP injector, 7 custom frosted-glass plate textures, cursor specular/bevel system, splash choreography, macOS `AppKit/WKWebView` & Windows `WebView2` floating pet hosts, Live2D-style accessory tracking scaffold, 5-language i18n pack, and self-updater.
+- **Usage**: Primary upstream fork base (`v11.32` + `v11.33-dev.4`), providing the `loop-companion.mjs` CDP injector, modular companion backend, 7 custom frosted-glass plate textures, cursor specular/bevel system, Daylight Porcelain light theme, Model Selector & Orchestrator glass beautification, GPU presets, splash choreography, macOS `AppKit/WKWebView` & Windows `WebView2` floating pet hosts, Live2D-style accessory tracking scaffold, 5-language i18n pack, and self-updater.
 
 > **Clean-Room MIT Guarantee**: All optical effects introduced in the Twilight Prism Optical Suite (cursor prism rim, semantic horizon work-state filament, cut-crystal effort bar styling, `CSS.highlights` 5-step ink stream reveal, damped-spring smooth caret, long code-block manual fold, and `Alt+Up/Down` turn jump) are original clean-room MIT implementations written independently from scratch.
 

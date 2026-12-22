@@ -1,19 +1,19 @@
 {
-  "version": "11.06-twilight-prism.2",
+  "version": "11.33-twilight-prism.1",
   "customFork": true,
   "upstreamRepo": "hillarybeasley8876-dot/antigravity-hakimi-theme",
   "repo": "GaoYangAlex/antigravity-twilight-prism",
   "branch": "main",
   "zipUrl": "https://github.com/GaoYangAlex/antigravity-twilight-prism/archive/refs/heads/main.zip",
-  "releaseZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.06/antigravity-hakimi-theme-v11.06.zip",
-  "codeZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.06/antigravity-hakimi-code-v11.06.zip",
-  "pack106ZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.06/antigravity-hakimi-106-pack.zip",
-  "updatedAt": "2026-12-18T01:40:00+09:00",
+  "releaseZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.32/antigravity-hakimi-theme-v11.32.zip",
+  "codeZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/v11.32/antigravity-hakimi-code-v11.32.zip",
+  "pack106ZipUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/wallpaper-packs-v1/antigravity-hakimi-106-pack-v3.zip",
+  "updatedAt": "2026-12-23T04:20:00+09:00",
   "notes": {
-    "zh-CN": "暮蓝棱镜 · Twilight Prism v11.06-twilight-prism.2（GaoYangAlex/antigravity-twilight-prism）：1) 新增「星尘代码粒子 (ambientFx)」动态氛围层（#gh-prism-astrolabe 星盘双环、14 组漂浮代码丝、四角钻石星芒、星尘散景、花瓣与彗星流星、指针星尘拖尾及点击水波纹）；2) 全端打通连点月亮亮度按钮 5 次切换「🌙 深夜陪伴模式 (midnightMode)」（侧栏月亮、输入框月亮球、桌面桌宠、面板亮度条均可触发/退出，开启后浮现弦月、暖金萤火与右上角柔和切换徽章）；3) 完整继承 Twilight Balcony 壁纸与 Clean-Room 棱镜光学套件。",
-    "zh-TW": "暮藍稜鏡 · Twilight Prism v11.06-twilight-prism.2（GaoYangAlex/antigravity-twilight-prism）：1) 新增「星塵程式碼粒子 (ambientFx)」動態氛圍層（星盤雙環、14 組漂浮程式碼絲、四角鑽石星芒、星塵散景、花瓣與流星、游標星塵拖尾及點擊波紋）；2) 全端打通連點月亮亮度按鈕 5 次切換「🌙 深夜陪伴模式 (midnightMode)」（側欄月亮、輸入框月亮球、桌面桌寵、面板亮度條皆可觸發/退出，開啟後浮現弦月與暖金螢火）；3) 完整繼承暮藍夜窗桌布與 Clean-Room 稜鏡光學套件。",
-    "en": "Twilight Prism v11.06-twilight-prism.2 (GaoYangAlex/antigravity-twilight-prism, MIT): 1) Added Living Twilight Code & Particle Atmosphere (ambientFx): rotating astrolabe HUD rings, 14 drifting code filaments, 4-point diamond stars, bokeh, petals, shooting meteors, cursor stardust trail & click ripples rendered cleanly inside bgLayer above dim/blur; 2) Universal 5-click brightness toggle for Midnight Companion Mode (midnightMode) across sidebar moon, composer orb, desktop pet & panel dimmer chips, bringing a moonlit crescent and warm pulsing fireflies; 3) Preserves Twilight Balcony wallpaper, calm preset, Lv.1 accessories, and prismOptics suite.",
-    "ja": "暮藍の稜鏡 · Twilight Prism v11.06-twilight-prism.2（MIT）：1) 「星屑＆コード粒子 (ambientFx)」雰囲気レイヤー追加（アストロラーベ双環、14種の浮遊コード片、四芒星・花びら・流星・カーソル星屑＆波紋）；2) 明るさ月ボタン5連打で「🌙 深夜おやすみ同伴モード (midnightMode)」を全UIでトグル可能に（三日月と暖かな蛍火を召喚）；3) 暮藍の夜窓壁紙・プリズム光学演出を完全統合。",
-    "ko": "노을 프리즘 · Twilight Prism v11.06-twilight-prism.2 (MIT): 1) '별빛 코드 파티클 (ambientFx)' 레이어 추가(아스트롤라베 링, 부유하는 코드 토큰, 다이아몬드 별빛, 꽃잎, 유성, 커서 별가루 궤적 및 클릭 파문); 2) 밝기 달 버튼 5연타로 '🌙 심야 동반 모드 (midnightMode)'를 사이드바/입력창/패널/펫 어디서나 켜고 끌 수 있도록 통합(초승달과 따뜻한 반딧불 연출); 3) 노을 밤창 배경 및 프리즘 광학 스위트 유지."
+    "zh-CN": "暮蓝棱镜 · Twilight Prism v11.33-twilight-prism.1（基于上游 v11.32 正式版 + v11.33-dev.4 模型选择器美化移植）：1) 完整合入上游 26 个版本升级（GPU 极限优化与高中低三档硬件预设 + 11 项自定义参数、纯 GPU opacity 丝滑过渡、拍一拍实时 Claude/GPT 额度修复、输入框上下文/compact 胶囊、趴输入框控制面板、星昼 Daylight 浅色主题、4 按钮侧边栏、双向自愈守护及 106-pack-v3 高清动作包）；2) 合入 dev 分支新版模型选择器与 Orchestrator 三级思考强度菜单毛玻璃美化；3) 完整保留并适配小窝独有功能：暮蓝夜窗壁纸与 balcony 预设、prismOptics 棱镜光学套件、ambientFx 星尘代码粒子层（联动省电/低配暂停）、全端连点 5 次亮度切换深夜陪伴模式、Lv.1 星盘圆镜与暮蓝贝雷帽、Antigravity 小窝.app 专属图标，以及基于 v11.32/106-pack-v3 重算的 90 组扩展动作头部追踪表。",
+    "zh-TW": "暮藍稜鏡 · Twilight Prism v11.33-twilight-prism.1（基於上游 v11.32 正式版 + v11.33-dev.4 模型選擇器美化移植）：1) 完整合入上游 26 個版本升級（GPU 極限最佳化與三檔硬體預設、純 GPU 過渡、拍一拍即時額度修復、上下文/compact 膠囊、趴輸入框面板、星晝 Daylight 主題、4 按鈕側欄、雙向自癒守護與 106-pack-v3）；2) 合入 dev 分支模型選擇器與 Orchestrator 三級選單毛玻璃美化；3) 完整保留暮藍夜窗桌布與 balcony 預設、prismOptics、ambientFx 星塵程式碼粒子層、5 連點深夜陪伴模式、Lv.1 專屬配飾、Antigravity 小窩.app 與重算後的 90 組擴充動作頭部追蹤表。",
+    "en": "Twilight Prism v11.33-twilight-prism.1 (rebased onto upstream v11.32 + v11.33-dev.4 Model Selector & Orchestrator glass beautification): 1) Inherits 26 upstream releases (Win/Mac GPU optimization, High/Med/Low tiers + 11 knobs, pure-GPU opacity veil transitions, live Claude/GPT pat quota fix, context/compact pill, composer-perch panel, Daylight light theme, 4-button sidebar, watchdog hardening & 106-pack-v3); 2) Includes dev Model Selector & 3rd-level Orchestrator effort picker glass styling across all 5 presets including balcony; 3) Preserves Twilight Balcony wallpaper, balcony preset, prismOptics, ambientFx (GPU-tier/pause aware), universal 5-click Midnight Companion mode, Lv.1 astrolabe_glasses & twilight_beret, Antigravity 小窝.app icon, and regenerated 90-clip ext head tracking.",
+    "ja": "暮藍の稜鏡 · Twilight Prism v11.33-twilight-prism.1（上流 v11.32 + v11.33-dev.4 モデルセレクター美化統合）：1) GPU最適化・3段階プリセット・純GPU遷移・リアルタイム残量修正・コンテキスト/compactカプセル・星昼テーマ・4ボタンサイドバー・106-pack-v3を継承；2) モデルセレクター＆Orchestrator3階層メニューのガラス美化を全5プリセットに適用；3) 暮藍の窓辺壁紙、balcony、prismOptics、ambientFx、5連打深夜モード、Lv.1専用アクセ、90動作拡張ヘッドトラックを完全保持。",
+    "ko": "황혼의 프리즘 · Twilight Prism v11.33-twilight-prism.1 (상류 v11.32 + v11.33-dev.4 모델 선택기 미화 이식): 1) GPU 최적화·3단계 프리셋·순수 GPU 전환·실시간 쿼터 수정·컨텍스트/compact 캡슐·별낮 테마·4버튼 사이드바·106-pack-v3 상속; 2) 모델 선택기 및 Orchestrator 3단계 메뉴 글래스 미화 적용; 3) 황혼의 발코니 배경, balcony 프리셋, prismOptics, ambientFx, 5연타 심야 모드, Lv.1 전용 악세서리, 90개 확장 액션 헤드 트래킹 완전 유지."
   }
 }

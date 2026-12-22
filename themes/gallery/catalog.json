@@ -1,0 +1,73 @@
+{
+  "version": 2,
+  "wallpapers": [
+    {
+      "id": "default",
+      "builtin": true,
+      "bundledImage": true,
+      "bundledVideo": true,
+      "assetRev": 1,
+      "legacyVideoBytes": [],
+      "framing": "right-ear-safe",
+      "imageRelPath": "themes/custom/bg.jpg",
+      "videoRelPath": "themes/custom/bg.mp4",
+      "previewRelPath": "themes/custom/preview.jpg",
+      "videoSpecs": "Ambient Loop · MP4",
+      "imageSpecs": "GPT Image · Twilight Balcony",
+      "imageSizeKB": 271,
+      "videoSizeMB": 2,
+      "imageDownloadUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/wallpaper-packs-v1/default_starlight_2k.jpg",
+      "videoDownloadUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/wallpaper-packs-v1/default_starlight_4k_24fps.mp4",
+      "names": {
+        "zh-CN": "暮蓝夜窗（小窝默认）",
+        "zh-TW": "暮藍夜窗（小窩預設）",
+        "en": "Twilight Balcony (Default)",
+        "ja": "暮藍の窓辺（デフォルト）",
+        "ko": "황혼의 발코니 (기본)"
+      },
+      "descs": {
+        "zh-CN": "GPT Image 暮蓝夜窗主视觉 · 柔和星尘光晕与静态/动态双模式（小窝专属内置）",
+        "zh-TW": "GPT Image 暮藍夜窗主視覺 · 柔和星塵光暈與靜態/動態雙模式（小窩專屬內建）",
+        "en": "GPT Image Twilight Balcony artwork · Soft ambient dusk glow with image/video modes (fork built-in)",
+        "ja": "GPT Image 暮藍の窓辺ビジュアル · 柔らかな夕暮れ光彩（フォーク標準内蔵）",
+        "ko": "GPT Image 황혼의 발코니 아트워크 · 은은한 노을빛 및 정지/영상 모드 (포크 기본 내장)"
+      }
+    },
+    {
+      "id": "shattered_prism",
+      "builtin": true,
+      "bundledImage": false,
+      "bundledVideo": false,
+      "assetRev": 3,
+      "legacyVideoBytes": [
+        185492017,
+        119260199
+      ],
+      "framing": "canvas-cover",
+      "focalX": 0.468,
+      "imageRelPath": "themes/gallery/shattered_prism/bg.jpg",
+      "videoRelPath": "themes/gallery/shattered_prism/bg.mp4",
+      "previewRelPath": "themes/gallery/shattered_prism/preview.jpg",
+      "videoSpecs": "4K · 60fps · 12s",
+      "imageSpecs": "2K · 2560×1440",
+      "imageSizeKB": 865,
+      "videoSizeMB": 36,
+      "imageDownloadUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/wallpaper-packs-v1/shattered_prism_2k.jpg",
+      "videoDownloadUrl": "https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/download/wallpaper-packs-v1/shattered_prism_4k_60fps.mp4",
+      "names": {
+        "zh-CN": "碎镜星穹 · 60fps",
+        "zh-TW": "碎鏡星穹 · 60fps",
+        "en": "Shattered Prism · 60fps",
+        "ja": "砕鏡星穹 · 60fps",
+        "ko": "부서진 프리즘 · 60fps"
+      },
+      "descs": {
+        "zh-CN": "失重元素棱镜碎片 · 轻量化仅附预览图，按需下载 4K 动态 + 2K 静态配套包",
+        "zh-TW": "失重元素稜鏡碎片 · 輕量化僅附預覽圖，按需下載 4K 動態 + 2K 靜態配套包",
+        "en": "Zero-G periodic crystal shards · Lightweight preview only; download 4K live + 2K static pack on demand",
+        "ja": "無重力プリズム結晶 · 軽量プレビュー同梱、4K動画＋2K静止画セットを任意ダウンロード",
+        "ko": "무중력 크리스탈 파편 · 경량 미리보기 포함, 4K 영상+2K 이미지 세트 선택 다운로드"
+      }
+    }
+  ]
+}

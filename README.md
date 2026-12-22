@@ -1,22 +1,14 @@
-# Antigravity Twilight Prism · 暮蓝棱镜（[`GaoYangAlex/antigravity-twilight-prism`](https://github.com/GaoYangAlex/antigravity-twilight-prism)）
+# Antigravity Twilight Prism（暮蓝棱镜 · 小窝定制版 `v11.33-twilight-prism.1`）
 
-> 本项目为基于开源 MIT 项目 [`hillarybeasley8876-dot/antigravity-hakimi-theme`](https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme)（`v11.06`）二次创作的 **Twilight Prism · 暮蓝棱镜（暮蓝夜窗 × Clean-Room 光学视效套件）**。完整保留上游跨平台渲染底座、磨砂纹理贴图体系与全部 MIT 版权致谢；所有光学动效均在本仓库内从零 **clean-room MIT 独立实现**，不含任何 GPL 代码。
-
-### 本版本核心结合与新增特性
-- **暮蓝夜窗（Twilight Balcony）静谧视觉与轻量化循环**：以经典阳台夜景为氛围锚点，经 `codex-cli` 内建 **GPT Image（`image_gen`）** 重绘为左暗右明、低视觉干扰的 `2K` 静谧壁纸（[`themes/custom/bg.jpg`](themes/custom/bg.jpg)），人物重塑为半披肩侧麻花辫、金丝圆框阅读眼镜、铜釉四芒星盘发夹与午夜蓝针织开衫穿搭；同步导出 `2.1 MB` `14s` 平滑循环环境视频 [`themes/custom/bg.mp4`](themes/custom/bg.mp4)，并保留经典原始壁纸备份 [`themes/custom/bg-balcony-classic.jpg`](themes/custom/bg-balcony-classic.jpg)。
-- **暮蓝星尘代码粒子舞台（`ambientFx`）与统一 5 连击深夜陪伴模式（`midnightMode`）**：
-  - **动态粒子与代码星轨层（`#gh-prism-astrolabe` + `#gh-prism-stage`）**：渲染在背景模糊/调暗层之上、`#root` 之下的 `60fps` 高清 2D 舞台（失焦/隐藏自动归零 `0fps`，自动让位分屏浏览器窗口），包含双层缓转星盘、14 组漂浮代码丝（`async fn`、`const λ`、`gl_FragColor` 等）、四角星芒、柔光散景、晚霞花瓣、随机彗星流星、输入框星火以及鼠标拖尾星尘与点击波纹；
-  - **全端统一连点 5 下深夜陪伴模式**：无论点击侧边栏月亮亮度按钮、输入框趴猫头顶月亮球、桌面桌宠还是快捷面板亮度条，连续点击 **5 下**即可切换 **🌙 深夜陪伴模式（`midnightMode`）**（触发午夜弦月、暖金萤火虫、温柔晚风节奏与右上角一键退出徽章）。
-- **克制柔和的第四档玻璃材质「暮蓝夜窗（`balcony`）」**：保留 7 层物理纹理与磨砂底板架构，收敛高饱和霓虹角晕与呼吸闪烁，设为默认材质（仍可随时切回 `Crystal / Velvet / Aurora`）。
-- **Clean-Room 暮蓝棱镜光学套件（可在快捷面板壁纸页「棱镜光学动效 / Prism Optical FX」一键开关 `prismOptics`）**：
-  - **光标追随棱镜边光（`--gh-rim-x/y`）**：在 `.surface-composer` 与用户气泡外框 `.agy-user-bubble-frame` 叠加随鼠标追踪的冷蓝 / 暮金边角光学折射高光，悬浮代码块与卡片时呈现细腻顶边冷暖折射；
-  - **AI 状态感知边框光丝（`data-gh-work-state`）**：根据空闲（`0fps` 静止）/ 思考 / 工具调用 / 等待审批 / 成功 / 异常自动切换暮蓝→琥珀→暮玫语义光带流转；
-  - **Cut-Crystal 星空思考滑块**：为 `#gh-codex-effort` 注入微星点晶面光泽、分档色彩流轨与二阶过冲弹性阻尼；
-  - **零 DOM 重排 5 阶墨韵流式渐显（`CSS.highlights`）**：AI 流式输出正文时使用浏览器原生高亮区间无损实现 `280ms` 五阶透明度墨韵渐显，结束即退回 `0fps`；
-  - **二阶临界阻尼平滑游标（`#gh-smooth-caret`）**：在输入框 Lexical 编辑区内提供细腻竖直暮光游标，带速率微拉伸与静止呼吸；IME 组合输入或失焦时自动回退原生游标；
-  - **长代码块折叠与对话快捷跳转**：超过 `32` 行且高度 `> 360px` 的静止代码块自动附带轻量「折叠 / 展开」药丸开关；使用 **`Alt + ↑ / ↓`** 在对话轮次之间平滑跳转并点亮光学脉冲。
-- **两款 Lv.1 免费实机随动桌宠配饰**：在衣橱内置并在 `drawAccessoryFront` 中实现头部姿态与侧脸透视追踪：**暮窗圆镜（`astrolabe_glasses`）** 与 **暮蓝星贝雷（`twilight_beret`）**。
-- **MIT 许可与 Clean-Room 声明**：上游 [`hillarybeasley8876-dot/antigravity-hakimi-theme`](https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme) 及 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) 所列全部桌宠动画与音频均遵守 MIT 许可；本仓所有新增光学/交互特效均为 clean-room MIT 独立实现，`gemini-loop/version.json` 设置 `customFork: true` 防止覆盖本地定制。
+> ✨ **基于上游 [`hillarybeasley8876-dot/antigravity-hakimi-theme`](https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme) `v11.32` 正式版 + `v11.33-dev.4` 模型选择器 / Orchestrator 三级菜单毛玻璃美化移植**（MIT License）。
+>
+> **小窝专属特性**：
+> - **暮蓝夜窗壁纸与 `balcony` 预设**（原生内置于 `themes/custom/`，受 `customFork: true` 保护不被上游包自动覆盖）；
+> - **Clean-Room 棱镜光学套件 (`prismOptics`)**：光标跟踪边光、语义工作状态光丝、5 步 `CSS.highlights` 墨韵流显、阻尼弹簧游标、长代码块手动折叠与 `Alt+Up/Down` 回合跳转；
+> - **星尘代码粒子舞台 (`ambientFx`)**：星盘双环、14 组漂浮代码丝、钻石星芒、散景花瓣、流星及指针拖尾，并联动 `v11.32` 省电/最小化/低配模式自动停渲；
+> - **全端通用 5 连点亮度 → `🌙 深夜陪伴模式 (midnightMode)`**：侧栏外观浮层、输入框月亮球、面板亮度条与桌面桌宠均支持触发/退出；
+> - **Lv.1 专属配饰 & 90 组扩展动作头部追踪**：`astrolabe_glasses`（暮窗圆镜）与 `twilight_beret`（暮蓝星贝雷），以及基于 `v11.32` + `106-pack-v3` 重算的 `sheets/head-track-ext.json`（覆盖全部 90 个扩展动作，Core-16 MAE `x=2.35px, y=3.26px`）；
+> - **专属启动器**：`Antigravity 小窝.app`（`assets/xiaowo-icon.icns`）。
 
 ---
 
@@ -28,10 +20,10 @@
 
 一套面向 **Google Antigravity** 的跨平台视觉主题与互动桌宠套件（零 `npm install` 依赖，支持 **macOS** 与 **Windows 10 / 11**，内置简中 / 繁中 / EN / 日本語 / 한국어 5 语言与一键自动更新）。
 
-> 📦 **直接下载安装包（推荐）**：前往 [**Releases 最新版**](https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/latest) 下载 `antigravity-hakimi-theme-v*.zip` 解压即可使用。
+> 📦 **直接下载稳定版安装包（推荐普通用户）**：前往 [**Releases 最新稳定版**](https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme/releases/latest) 下载 `antigravity-hakimi-theme-v*.zip` 解压即可使用（仅在累积阶段性正式版时推送更新，日常无频繁弹窗打扰；如需体验日常维护与尝鲜特性，可在桌宠面板「设置 → GitHub 同步更新」一键切换至 **`Dev 分支`** 或使用 `git clone -b dev` 拉取）。
 
 ## 核心特性
-- **4K 动态 / 2K 静态壁纸 + 三套磨砂玻璃质感 + 1:1 晶体断层开屏演绎**：支持 **晶曜（Crystal）/ 丝绒（Velvet）/ 极光（Aurora）** 质感切换、四档亮度与模糊调节、全屏顶栏防遮耳自适应对齐、光标微光追踪、支持导入本地 MP4/MOV/WEBM/JPG/PNG/WEBP 壁纸；全平台（macOS / Windows / Linux）内置 **递归 BSP 晶体断层反重力开屏动画**（可选 **完整 5s / 极速 2.6s / 关闭**，开屏右下角支持一键「不再自动播放」，面板主题/设置页、聊天框趴猫头顶 `✦` 光球与 Windows 托盘均可随时切换或预览）。
+- **4K 动态 / 2K 静态壁纸 + 四套磨砂玻璃质感 + 1:1 晶体断层开屏演绎**：支持 **晶曜（Crystal）/ 丝绒（Velvet）/ 极光（Aurora）/ 星昼浅瓷（Daylight）** 质感切换、四档亮度与模糊调节、全屏顶栏防遮耳自适应对齐、光标微光追踪、支持导入本地 MP4/MOV/WEBM/JPG/PNG/WEBP 壁纸；全平台（macOS / Windows / Linux）内置 **递归 BSP 晶体断层反重力开屏动画**（可选 **完整 5s / 极速 2.6s / 关闭**，开屏右下角支持一键「不再自动播放」，面板主题/设置页、聊天框趴猫头顶 `✦` 光球与 Windows 托盘均可随时切换或预览）。
 - **星光晶体思考强度快捷滑块 & 会话产出右键直达访达 / 资源管理器**：在聊天输入框左下角模型选择器右侧原生融合 **星光晶体思考强度滑块**（`✦ ◇──◇──◆`，直驱 React 模型上下文，拖动或点击 0ms 无弹窗闪烁切换 `Low / Medium / High / XHigh`）；在会话内的文件胶囊、链接或代码路径上**右键**，一键在 **Windows 文件资源管理器 / macOS 访达** 中高亮定位、系统默认打开或复制完整路径。
 - **侧边栏抽象几何视效 & 单宠「拖拽磁吸聊天框 ⇄ 拉出桌面」 / 冰雪交互**：内建 60fps 明日方舟风断裂晶簇几何交互装置；哈基米支持在**桌面自由悬浮**与**趴在聊天框顶沿**之间无缝单宠切换（全屏永远只有 1 只猫猫、绝不重复，且**1:1 严格保持桌面真实体积**）——拖着桌面哈基米靠近聊天框时顶沿自动亮起星光磁吸光带与「松手吸附聊天框」浮标，松手即精准吸附在对应水平位置趴好并弹跳致意；趴在聊天框时自带实时眨眼、AI 思考/工具调用同步动画、拍一拍显示 Token 套餐额度气泡，悬停弧形展开 💎材质 / 💧模糊 / 🌙亮度三枚磨砂快捷开关（并自动收起侧边栏重复图标），往上拖拽拉出（直接在光标位置就地弹出）、双击、右键（直开完整面板）或点侧边栏 `↗` 即可秒跳回桌面自由活动；同时兼容原生积雪与冰霜特效，打字时顶沿积雪会吹散雪沫并顺滑消融。
 - **哈基米互动桌宠（核心 18 组 96 帧 HD 动画 + 一键解锁全量 106 组扩展动作 + 闭眼呼吸小憩 / 自然眨眼）**：
@@ -57,16 +49,16 @@
 ### Windows 10 / 11
 1. 克隆或下载仓库到任意目录（推荐 `C:\Users\<用户名>\.agent-theme`）：
    ```powershell
-   git clone https://github.com/GaoYangAlex/antigravity-twilight-prism.git "$HOME\.agent-theme"
+   git clone https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme.git "$HOME\.agent-theme"
    ```
 2. 进入 `gemini-loop` 目录，双击 **`start-windows.bat`** 一键启动后台服务并以主题模式启动 Antigravity。
-3. （可选）右键 **`install-windows-autostart.ps1`** →「使用 PowerShell 运行」，安装开机无黑框静默自启并生成桌面主题快捷方式。
-   - 更多说明见 [`gemini-loop/README-WINDOWS.md`](gemini-loop/README-WINDOWS.md)。
+3. （可选）直接双击 **`install-windows-autostart.bat`**，一键安装开机无黑框静默自启（默认单图标模式，**不会在桌面生成第二个重复的 Antigravity 图标**，以后直接点击原版 Antigravity 图标启动即自动挂载主题；如曾安装过旧版也会自动清理重复桌面图标）。
+   - 更多说明（含无后台按需启动 `-ShortcutOnly`）见 [`gemini-loop/README-WINDOWS.md`](gemini-loop/README-WINDOWS.md)。
 
 ### macOS
 1. 克隆到 `~/.agent-theme`：
    ```bash
-   git clone https://github.com/GaoYangAlex/antigravity-twilight-prism.git ~/.agent-theme
+   git clone https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme.git ~/.agent-theme
    ```
 2. 双击 **`gemini-loop/install-macos-autostart.command`**（或在终端执行 `node ~/.agent-theme/gemini-loop/install-macos-autostart.mjs`）：
    - 自动安装开机自启后台服务与原生桌宠（`LaunchAgents`），**不会在启动台或 `/Applications` 创建多余的重复图标**。
@@ -92,6 +84,7 @@
 │   ├── floating-pet-win.cs             # Windows 原生 Win32/WebView2 透明全桌面悬浮窗宿主（零依赖自动编译）
 │   ├── relaunch-antigravity-themed.mjs # 跨平台 Antigravity CDP 主题模式启动器
 │   ├── start-windows.bat / .ps1 / .vbs # Windows 一键启动与无黑框自启脚本
+│   ├── install-windows-autostart.bat / .ps1 # Windows 双击开机自启安装器（默认单图标模式）
 │   ├── uninstall.mjs                   # 跨平台一键卸载器（即时还原原生 UI / 清除自启与缓存 / 可选彻底删除）
 │   ├── uninstall-macos.command         # macOS 双击交互式卸载脚本
 │   ├── uninstall-windows.bat / .ps1    # Windows 双击交互式卸载脚本（清理快捷方式与 WebView2 缓存）

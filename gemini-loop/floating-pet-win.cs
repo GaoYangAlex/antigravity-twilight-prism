@@ -66,6 +66,22 @@ namespace HakimiFloatingPetWin
         public byte B;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
     #endregion
 
     #region WebView2 COM Interfaces (exact vtable layouts from Microsoft WebView2.h)
@@ -205,7 +221,7 @@ namespace HakimiFloatingPetWin
         [PreserveSig] int remove_ScriptDialogOpening(long t);
         [PreserveSig] int add_PermissionRequested(IntPtr h, out long t);
         [PreserveSig] int remove_PermissionRequested(long t);
-        [PreserveSig] int add_ProcessFailed(IntPtr h, out long t);
+        [PreserveSig] int add_ProcessFailed(ICoreWebView2ProcessFailedEventHandler h, out long t);
         [PreserveSig] int remove_ProcessFailed(long t);
         [PreserveSig] int AddScriptToExecuteOnDocumentCreated([MarshalAs(UnmanagedType.LPWStr)] string js, IntPtr h);
         [PreserveSig] int RemoveScriptToExecuteOnDocumentCreated([MarshalAs(UnmanagedType.LPWStr)] string id);
@@ -236,6 +252,18 @@ namespace HakimiFloatingPetWin
     interface ICoreWebView2ExecuteScriptCompletedHandler
     {
         [PreserveSig] int Invoke(int errorCode, [MarshalAs(UnmanagedType.LPWStr)] string result);
+    }
+
+    [ComImport, Guid("8155a9a4-1474-4a86-8cae-151b0fa6b8ca"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ICoreWebView2ProcessFailedEventArgs
+    {
+        [PreserveSig] int get_ProcessFailedKind(out int kind);
+    }
+
+    [ComImport, Guid("79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ICoreWebView2ProcessFailedEventHandler
+    {
+        [PreserveSig] int Invoke(ICoreWebView2 sender, ICoreWebView2ProcessFailedEventArgs args);
     }
 
     #endregion
@@ -286,11 +314,32 @@ namespace HakimiFloatingPetWin
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+        public const uint TH32CS_SNAPPROCESS = 0x00000002u;
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr LoadLibrary(string lpFileName);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
         public static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
@@ -490,6 +539,19 @@ namespace HakimiFloatingPetWin
         }
     }
 
+    sealed class ActionProcessFailedHandler : ICoreWebView2ProcessFailedEventHandler
+    {
+        private readonly Action<ICoreWebView2, int> _cb;
+        public ActionProcessFailedHandler(Action<ICoreWebView2, int> cb) { _cb = cb; }
+        public int Invoke(ICoreWebView2 sender, ICoreWebView2ProcessFailedEventArgs args)
+        {
+            int kind = -1;
+            try { if (args != null) args.get_ProcessFailedKind(out kind); } catch { }
+            try { if (_cb != null) _cb(sender, kind); } catch { }
+            return 0;
+        }
+    }
+
     #endregion
 
     #region Transparent Borderless Form
@@ -654,7 +716,7 @@ namespace HakimiFloatingPetWin
         private readonly int _port;
         private readonly string _baseDir;
         private readonly string _logPath;
-        private readonly int _companionPid;
+        private volatile int _companionPid;
         private readonly uint _myPid;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
 
@@ -674,6 +736,23 @@ namespace HakimiFloatingPetWin
         private ActionMsgHandler _panelMsgHandler;
         private ActionExecHandler _noopExecHandler;
         private ActionExecHandler _probeExecHandler;
+        private ActionProcessFailedHandler _petProcessFailedHandler;
+        private ActionProcessFailedHandler _panelProcessFailedHandler;
+
+        // Stability, sleep/lock suspend & WebView2 GPU/renderer memory watchdog (fixes Issue #12)
+        private readonly long _appStartedAtMs = NowMs();
+        private bool _hostPowerSuspended = false;
+        private bool _lastSentJsSuspended = false;
+        private long _lastProcessReloadMs = 0;
+        private long _lastSelfRestartMs = 0;
+        private long _lastMemCheckMs = 0;
+        private volatile bool _memCheckInFlight = false;
+        private int _memHighStrikes = 0;
+        private int _wv2MaxPrivateMb = 760;
+        private long _lastWsTrimMs = 0;
+        private int _lastMotionCursorX = -99999;
+        private int _lastMotionCursorY = -99999;
+        private long _lastMotionMoveMs = 0;
 
         private readonly System.Windows.Forms.Timer _fastTimer;
         private readonly System.Windows.Forms.Timer _bindTimer;
@@ -754,6 +833,20 @@ namespace HakimiFloatingPetWin
         private bool _probeHitPending = false;
         private long _probeHitLastAt = 0;
         private long _probeHitLastSent = 0;
+        private double _lastProbeMouseX = double.NaN;
+        private double _lastProbeMouseY = double.NaN;
+        private POINT _lastIdleCursor;
+        private RECT _panelBounds;
+        private bool _panelBoundsValid;
+        private long _lastIdleGeometryAt;
+        private IntPtr _cachedAgyForeground;
+        private double _cachedDpiScale = 1.0;
+        private long _cachedDpiScaleAt = 0;
+        private HashSet<uint> _cachedAgyPids = new HashSet<uint>();
+        private IntPtr _cachedAgyHwnd = IntPtr.Zero;
+        private long _cachedAgyScanAt = 0;
+        private IntPtr _lastTopmostFgHwnd = IntPtr.Zero;
+        private long _lastTopmostAssertAt = 0;
 
         private int _dragMouseStartX = 0;
         private int _dragMouseStartY = 0;
@@ -782,9 +875,15 @@ namespace HakimiFloatingPetWin
         private long _landCoastLastMs = 0;
         private long _landCoastUntil = 0;
 
-        private long _lastHealthCheckMs = 0;
-        private int _healthFailCount = 0;
-        private bool _healthProbeInFlight = false;
+        // One worker owns health, PID adoption and recovery. Only marker timestamps use wall time.
+        private readonly Stopwatch _watchdogClock = Stopwatch.StartNew();
+        private long _lastHealthCheckMs = -3500;
+        private int _healthProbeInFlight;
+        private int _healthFailCount;
+        private long _companionReviveCooldownUntilMs;
+        private int _companionReviveConsecutiveFails;
+        private readonly List<long> _companionReviveHistory = new List<long>();
+        private volatile bool _autoExitWithAgy = false;
         private DateTime _lastPrefsWriteUtc = DateTime.MinValue;
         private NotifyIcon _trayIcon = null;
         private IntPtr _trayIconHandle = IntPtr.Zero;
@@ -798,18 +897,20 @@ namespace HakimiFloatingPetWin
         private string _lang = "zh-CN";
         private bool _bgEnabled = true;
         private bool _cdpConnected = false;
+        private bool _cdpStateKnown = false;
         private bool _autoAttachTheme = true;
         private string _splashMode = "full";
-        private long _lastCdpProbeMs = 0;
-        private bool _cdpProbeInFlight = false;
         private long _noCdpFirstSeenMs = 0;
         private IntPtr _lastNotifiedNoCdpHwnd = IntPtr.Zero;
         private long _lastRelaunchReqMs = 0;
-        private bool _userQuitRequested = false;
-        private bool _companionShutdown = false;
-        private bool _internalDisposing = false;
+        private volatile bool _userQuitRequested = false;
+        private volatile bool _companionShutdown = false;
+        private volatile bool _internalDisposing = false;
+        private bool IsQuitting { get { return _internalDisposing || _userQuitRequested || _companionShutdown; } }
         private bool _initialPopAtCursor = false;
         private bool _pendingInitialOpenPanel = false;
+        private bool _pendingOpenSettingsTab = false;
+        private bool _gpuAcceleration = true;
 
         public HakimiPetApp(int port, string baseDir, int companionPid)
         {
@@ -819,10 +920,19 @@ namespace HakimiFloatingPetWin
             _companionPid = companionPid;
             _myPid = (uint)Process.GetCurrentProcess().Id;
 
+            if (string.Equals((Environment.GetEnvironmentVariable("HAKIMI_REOPEN_SETTINGS") ?? "").Trim(), "1", StringComparison.OrdinalIgnoreCase))
+            {
+                Environment.SetEnvironmentVariable("HAKIMI_REOPEN_SETTINGS", null);
+                _pendingInitialOpenPanel = true;
+                _pendingOpenSettingsTab = true;
+            }
+
             HydrateInitialPrefs();
 
             _petWin = new FloatingHostForm(true);
             _panelWin = new FloatingHostForm(false);
+            _panelWin.LocationChanged += delegate { _panelBoundsValid = false; };
+            _panelWin.SizeChanged += delegate { _panelBoundsValid = false; };
 
             // Initial position at bottom-right of primary monitor work area
             var wa = Screen.PrimaryScreen.WorkingArea;
@@ -851,6 +961,8 @@ namespace HakimiFloatingPetWin
             SetPanelWindowPhysicalRect(_savedFullX, Math.Max(wa.Top + 8, _savedFullY - ScalePx(PANEL_H, scale)), ScalePx(PANEL_W, scale), ScalePx(PANEL_H, scale));
 
             _petWin.OnDpiScaleChanged = OnPetDpiChanged;
+            _petWin.LocationChanged += delegate { _lastIdleGeometryAt = 0; };
+            _petWin.SizeChanged += delegate { _lastIdleGeometryAt = 0; };
             _petWin.FormClosed += delegate
             {
                 if (!_internalDisposing && !_companionShutdown && !_userQuitRequested)
@@ -865,8 +977,29 @@ namespace HakimiFloatingPetWin
             _probeExecHandler = new ActionExecHandler(OnProbeHitResult);
             _petMsgHandler = new ActionMsgHandler(OnWebMessage);
             _panelMsgHandler = new ActionMsgHandler(OnWebMessage);
+            _petProcessFailedHandler = new ActionProcessFailedHandler(OnPetProcessFailed);
+            _panelProcessFailedHandler = new ActionProcessFailedHandler(OnPanelProcessFailed);
 
-            _fastTimer = new System.Windows.Forms.Timer { Interval = 8 };
+            _wv2MaxPrivateMb = _gpuAcceleration ? 760 : 520;
+            try
+            {
+                string rawMaxMb = Environment.GetEnvironmentVariable("HAKIMI_WIN_WV2_MAX_MB");
+                int parsedMaxMb;
+                if (!string.IsNullOrEmpty(rawMaxMb) && int.TryParse(rawMaxMb.Trim(), out parsedMaxMb) && parsedMaxMb >= 384)
+                {
+                    _wv2MaxPrivateMb = parsedMaxMb;
+                }
+            }
+            catch { }
+
+            try
+            {
+                SystemEvents.SessionSwitch += OnSystemSessionSwitch;
+                SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
+            }
+            catch { }
+
+            _fastTimer = new System.Windows.Forms.Timer { Interval = 33 };
             _fastTimer.Tick += delegate { FastMotionTick(); };
 
             _bindTimer = new System.Windows.Forms.Timer { Interval = 350 };
@@ -1006,13 +1139,57 @@ namespace HakimiFloatingPetWin
             catch { }
         }
 
+        private bool IsComposerPerchActive()
+        {
+            if (!string.Equals(_petDockMode, "composer", StringComparison.OrdinalIgnoreCase)) return false;
+            if (_cdpStateKnown) return _cdpConnected;
+            // Before first /health or SSE cdpStatus arrives (~100ms at boot), avoid a 1-frame desktop flash
+            // only if an Antigravity main window is currently visible; once cdpStatus arrives, _cdpConnected is authoritative.
+            IntPtr agyHwnd;
+            RECT agyRect;
+            HashSet<uint> agyPids;
+            return FindAntigravityMainWindow(out agyHwnd, out agyRect, out agyPids) && agyHwnd != IntPtr.Zero;
+        }
+
+        private bool ShouldFloatOnDesktop()
+        {
+            return _petEnabledOverall && !IsComposerPerchActive();
+        }
+
+        private void ApplyCdpConnectionState(bool connected)
+        {
+            bool changed = !_cdpStateKnown || (_cdpConnected != connected);
+            _cdpStateKnown = true;
+            _cdpConnected = connected;
+            if (!connected)
+            {
+                _compRectValid = false;
+                _hasDragSnapZone = false;
+                if (_dragNearComposer)
+                {
+                    _dragNearComposer = false;
+                    EvalPetJs("window.__petSetSnapPreview && window.__petSetSnapPreview(false);");
+                }
+            }
+            if (changed)
+            {
+                bool nextFloat = ShouldFloatOnDesktop();
+                bool wantOrb = !nextFloat && !_petEnabledOverall && !_cdpConnected;
+                if (nextFloat != _isPetVisible || wantOrb != _isOrbMode)
+                {
+                    ApplyVisibility(nextFloat, wantOrb, false);
+                }
+                UpdateTrayMenuText();
+            }
+        }
+
         private void TogglePetFromTray()
         {
             bool nextVis = !_petEnabledOverall;
             _petEnabledOverall = nextVis;
-            bool perched = string.Equals(_petDockMode, "composer", StringComparison.OrdinalIgnoreCase);
-            bool nextFloat = nextVis && !perched;
-            ApplyVisibility(nextFloat, false, nextFloat);
+            bool nextFloat = ShouldFloatOnDesktop();
+            bool useOrb = !nextVis && (_cdpStateKnown && !_cdpConnected);
+            ApplyVisibility(nextFloat, useOrb, nextFloat);
             PostCompanion("/api/pet-toggle", "{\"visible\":" + (nextVis ? "true" : "false") + "}");
             UpdateTrayMenuText();
         }
@@ -1042,10 +1219,19 @@ namespace HakimiFloatingPetWin
                 _trayDockModeItem = new ToolStripMenuItem("让哈基米趴到输入框", null, delegate
                 {
                     bool perched = string.Equals(_petDockMode, "composer", StringComparison.OrdinalIgnoreCase);
+                    if (!perched && _cdpStateKnown && !_cdpConnected)
+                    {
+                        _petEnabledOverall = true;
+                        if (!_isPetVisible) ApplyVisibility(true, false, false);
+                        PostCompanion("/api/pet-cmd", "{\"cmd\":\"need-agy-for-perch\"}");
+                        UpdateTrayMenuText();
+                        return;
+                    }
                     string nextMode = perched ? "desktop" : "composer";
                     _petDockMode = nextMode;
                     _petEnabledOverall = true;
-                    ApplyVisibility(nextMode == "desktop", false, nextMode == "desktop");
+                    bool nextFloat = ShouldFloatOnDesktop();
+                    ApplyVisibility(nextFloat, false, nextFloat && !_isPetVisible);
                     PostCompanion("/api/pet-dock", "{\"dockMode\":\"" + nextMode + "\"}");
                     UpdateTrayMenuText();
                 });
@@ -1117,12 +1303,44 @@ namespace HakimiFloatingPetWin
             }
         }
 
+        private readonly object _logLock = new object();
+        private static readonly Encoding LogEncoding = new UTF8Encoding(false);
+
+        private static void TrimLogTail(FileStream log)
+        {
+            // Include the preceding byte so a line starting exactly at the boundary survives.
+            const int tailLength = 256 * 1024 + 1;
+            log.Seek(-tailLength, SeekOrigin.End);
+            byte[] tail;
+            using (var reader = new BinaryReader(log, LogEncoding, true))
+                tail = reader.ReadBytes(tailLength);
+            if (tail.Length != tailLength) throw new EndOfStreamException();
+
+            // Copy only complete lines, never a partial UTF-8 code point or a torn last write.
+            int first = Array.IndexOf(tail, (byte)'\n');
+            int last = Array.LastIndexOf(tail, (byte)'\n');
+            log.Position = 0;
+            if (last > first) log.Write(tail, first + 1, last - first);
+            log.SetLength(log.Position);
+        }
+
         private void Log(string msg)
         {
             try
             {
-                string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] [floating-pet-win] " + msg + "\r\n";
-                File.AppendAllText(_logPath, line, Encoding.UTF8);
+                lock (_logLock)
+                {
+                    if (msg != null && msg.Length > 32768) msg = msg.Substring(0, 32768) + " [truncated]";
+                    string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) +
+                        "] [floating-pet-win] [pid=" + _myPid + "] " + msg + "\r\n";
+                    byte[] bytes = LogEncoding.GetBytes(line);
+                    using (var log = new FileStream(_logPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
+                    {
+                        if (log.Length + bytes.Length > 4 * 1024 * 1024) TrimLogTail(log);
+                        else log.Seek(0, SeekOrigin.End);
+                        log.Write(bytes, 0, bytes.Length);
+                    }
+                }
             }
             catch { }
         }
@@ -1166,6 +1384,10 @@ namespace HakimiFloatingPetWin
         {
             try
             {
+                string envGpu = (Environment.GetEnvironmentVariable("HAKIMI_GPU_ACCEL") ?? "").Trim();
+                if (string.Equals(envGpu, "0", StringComparison.OrdinalIgnoreCase)) _gpuAcceleration = false;
+                else if (string.Equals(envGpu, "1", StringComparison.OrdinalIgnoreCase)) _gpuAcceleration = true;
+
                 string prefsPath = Path.Combine(_baseDir, "prefs.json");
                 if (!File.Exists(prefsPath)) return;
                 _lastPrefsWriteUtc = File.GetLastWriteTimeUtc(prefsPath);
@@ -1190,6 +1412,10 @@ namespace HakimiFloatingPetWin
                 {
                     _boundToAgy = (bool)v;
                 }
+                if (obj.TryGetValue("autoExitWithAgy", out v) && v is bool)
+                {
+                    _autoExitWithAgy = (bool)v;
+                }
                 if (obj.TryGetValue("petDockMode", out v) && v is string)
                 {
                     string dm = (string)v;
@@ -1203,9 +1429,13 @@ namespace HakimiFloatingPetWin
                 {
                     _bgEnabled = (bool)v;
                 }
-                    if (obj.TryGetValue("petVisible", out v) && v is bool)
+                if (obj.TryGetValue("petVisible", out v) && v is bool)
                 {
                     _petEnabledOverall = (bool)v;
+                }
+                if (obj.TryGetValue("gpuAcceleration", out v) && v is bool)
+                {
+                    _gpuAcceleration = (bool)v;
                 }
                 object orbObj;
                 if (obj.TryGetValue("orbPosWin", out orbObj) && orbObj is Dictionary<string, object>)
@@ -1219,7 +1449,7 @@ namespace HakimiFloatingPetWin
                         _hasSavedOrbPos = true;
                     }
                 }
-                _isPetVisible = _petEnabledOverall && !string.Equals(_petDockMode, "composer", StringComparison.OrdinalIgnoreCase);
+                _isPetVisible = ShouldFloatOnDesktop();
                 object popObj;
                 if (_isPetVisible && obj.TryGetValue("popOutAt", out popObj) && popObj is Dictionary<string, object>)
                 {
@@ -1251,24 +1481,45 @@ namespace HakimiFloatingPetWin
             catch { }
         }
 
+        private static string StripWebView2GpuDisableFlags(string rawArgs)
+        {
+            if (string.IsNullOrEmpty(rawArgs)) return "";
+            string stripped = System.Text.RegularExpressions.Regex.Replace(
+                rawArgs,
+                @"(?i)(?:^|\s)--(?:disable-accelerated-2d-canvas|disable-gpu)(?=\s|$)",
+                " "
+            );
+            return System.Text.RegularExpressions.Regex.Replace(stripped, @"\s+", " ").Trim();
+        }
+
         private void InitWebView2()
         {
             try
             {
-                // Allow WebAudio & WAV effects to play without first-click gesture block
+                // Allow WebAudio & WAV effects without gesture block. Respect user's gpuAcceleration setting
+                // (default ON -> D3D11 ANGLE 2D canvas guarded by idle sheet purge & memory watchdog;
+                // OFF -> safe CPU Skia 2D canvas with intact transparent DWM window).
                 string prevArgs = Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") ?? "";
-                if (prevArgs.IndexOf("autoplay-policy", StringComparison.OrdinalIgnoreCase) < 0)
+                string mergedArgs = StripWebView2GpuDisableFlags(prevArgs);
+                if (mergedArgs.IndexOf("autoplay-policy", StringComparison.OrdinalIgnoreCase) < 0)
                 {
-                    Environment.SetEnvironmentVariable(
-                        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                        (prevArgs + " --autoplay-policy=no-user-gesture-required").Trim()
-                    );
+                    mergedArgs = (mergedArgs + " --autoplay-policy=no-user-gesture-required").Trim();
                 }
+                string envAccelOverride = (Environment.GetEnvironmentVariable("HAKIMI_WIN_ACCEL_2D") ?? "").Trim();
+                bool useGpuAccel = _gpuAcceleration;
+                if (string.Equals(envAccelOverride, "1", StringComparison.OrdinalIgnoreCase)) useGpuAccel = true;
+                else if (string.Equals(envAccelOverride, "0", StringComparison.OrdinalIgnoreCase)) useGpuAccel = false;
+                if (!useGpuAccel)
+                {
+                    mergedArgs = (mergedArgs + " --disable-accelerated-2d-canvas").Trim();
+                }
+                Environment.SetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", mergedArgs);
+                Log("WebView2 GPU acceleration: " + (useGpuAccel ? "ON (D3D11 2D canvas)" : "OFF (CPU Skia 2D canvas)"));
 
                 string udf = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "AntigravityHakimiPet",
-                    "WebView2"
+                    useGpuAccel ? "WebView2" : "WebView2-sw"
                 );
                 try { Directory.CreateDirectory(udf); } catch { }
 
@@ -1454,7 +1705,7 @@ namespace HakimiFloatingPetWin
             env.CreateCoreWebView2Controller(_panelWin.Handle, _panelCtrlHandler);
         }
 
-        private void ConfigureController(ICoreWebView2Controller ctrl, FloatingHostForm host, bool initiallyVisible, string url, ActionMsgHandler msgHandler, out ICoreWebView2 wvOut)
+        private void ConfigureController(ICoreWebView2Controller ctrl, FloatingHostForm host, bool initiallyVisible, string url, ActionMsgHandler msgHandler, ActionProcessFailedHandler failHandler, out ICoreWebView2 wvOut)
         {
             wvOut = null;
             host.Controller = ctrl;
@@ -1488,6 +1739,15 @@ namespace HakimiFloatingPetWin
                 catch { }
                 long tok;
                 wv.add_WebMessageReceived(msgHandler, out tok);
+                if (failHandler != null)
+                {
+                    try
+                    {
+                        long failTok;
+                        wv.add_ProcessFailed(failHandler, out failTok);
+                    }
+                    catch { }
+                }
                 wv.Navigate(url);
             }
         }
@@ -1502,8 +1762,8 @@ namespace HakimiFloatingPetWin
                 return;
             }
             _petCtrl = ctrl;
-            ConfigureController(ctrl, _petWin, true, "http://127.0.0.1:" + _port + "/pet-window.html", _petMsgHandler, out _petWv);
-            _fastTimer.Start();
+            ConfigureController(ctrl, _petWin, _isPetVisible && !_hostPowerSuspended, "http://127.0.0.1:" + _port + "/pet-window.html", _petMsgHandler, _petProcessFailedHandler, out _petWv);
+            if ((_isShowingOnScreen || _isPanelOpen) && !_hostPowerSuspended) UpdateFastTimerPace(true);
             _bindTimer.Start();
             SyncBindingTick();
             Log("Pet WebView2 mounted (port=" + _port + ", boundToAgy=" + _boundToAgy + ")");
@@ -1517,12 +1777,295 @@ namespace HakimiFloatingPetWin
                 return;
             }
             _panelCtrl = ctrl;
-            ConfigureController(ctrl, _panelWin, _isPanelOpen, "http://127.0.0.1:" + _port + "/pet-window.html?view=panel", _panelMsgHandler, out _panelWv);
+            string panelUrl = "http://127.0.0.1:" + _port + "/pet-window.html?view=panel" + (_pendingOpenSettingsTab ? "&tab=settings&gpuChanged=1" : "");
+            _pendingOpenSettingsTab = false;
+            ConfigureController(ctrl, _panelWin, _isPanelOpen, panelUrl, _panelMsgHandler, _panelProcessFailedHandler, out _panelWv);
             Log("Panel WebView2 mounted");
             if (_pendingInitialOpenPanel && _isPetVisible)
             {
                 _pendingInitialOpenPanel = false;
                 SetPanelOpenState(true);
+            }
+        }
+
+        private void NotifyPetHostSuspended(bool suspended)
+        {
+            if (_petWv == null) return;
+            if (suspended == _lastSentJsSuspended) return;
+            _lastSentJsSuspended = suspended;
+            EvalPetJs("if(typeof window.__petSetHostSuspended==='function'){window.__petSetHostSuspended(" + (suspended ? "true" : "false") + ");}");
+        }
+
+        private void OnSystemSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e == null) return;
+            bool lockState = (e.Reason == SessionSwitchReason.SessionLock || e.Reason == SessionSwitchReason.ConsoleDisconnect || e.Reason == SessionSwitchReason.RemoteDisconnect);
+            bool unlockState = (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect || e.Reason == SessionSwitchReason.RemoteConnect);
+            if (!lockState && !unlockState) return;
+            try
+            {
+                if (_petWin != null && _petWin.IsHandleCreated && !_petWin.IsDisposed)
+                {
+                    _petWin.BeginInvoke((MethodInvoker)delegate { SetHostPowerSuspended(lockState, "SessionSwitch:" + e.Reason); });
+                }
+            }
+            catch { }
+        }
+
+        private void OnSystemPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e == null) return;
+            if (e.Mode != PowerModes.Suspend && e.Mode != PowerModes.Resume) return;
+            bool susp = (e.Mode == PowerModes.Suspend);
+            try
+            {
+                if (_petWin != null && _petWin.IsHandleCreated && !_petWin.IsDisposed)
+                {
+                    _petWin.BeginInvoke((MethodInvoker)delegate { SetHostPowerSuspended(susp, "PowerMode:" + e.Mode); });
+                }
+            }
+            catch { }
+        }
+
+        private void SetHostPowerSuspended(bool suspended, string reason)
+        {
+            if (_internalDisposing || suspended == _hostPowerSuspended) return;
+            _hostPowerSuspended = suspended;
+            Log("Host power/session state -> suspended=" + suspended + " (" + reason + ")");
+            if (suspended)
+            {
+                try { _fastTimer.Stop(); } catch { }
+                NotifyPetHostSuspended(true);
+                if (_petCtrl != null) { try { _petCtrl.put_IsVisible(false); } catch { } }
+                if (_panelCtrl != null) { try { _panelCtrl.put_IsVisible(false); } catch { } }
+            }
+            else
+            {
+                if (_petCtrl != null) { try { _petCtrl.put_IsVisible(_isShowingOnScreen); } catch { } }
+                if (_panelCtrl != null && _isPanelOpen) { try { _panelCtrl.put_IsVisible(true); } catch { } }
+                NotifyPetHostSuspended(!_isShowingOnScreen || _isOrbMode);
+                if (_isShowingOnScreen || _isPanelOpen) UpdateFastTimerPace(true);
+            }
+        }
+
+        private void OnPetProcessFailed(ICoreWebView2 sender, int kind)
+        {
+            Log("WARN: Pet WebView2 ProcessFailed kind=" + kind);
+            long now = NowMs();
+            if (kind == 0)
+            {
+                ScheduleCleanSelfRestart("WebView2 BrowserProcessExited");
+                return;
+            }
+            if ((kind == 1 || kind == 2 || kind == 3 || kind == 6) && now - _lastProcessReloadMs >= 10000)
+            {
+                _lastProcessReloadMs = now;
+                _lastSentJsSuspended = false;
+                try
+                {
+                    if (sender != null) sender.Reload();
+                    else if (_petWv != null) _petWv.Reload();
+                }
+                catch { }
+            }
+        }
+
+        private void OnPanelProcessFailed(ICoreWebView2 sender, int kind)
+        {
+            Log("WARN: Panel WebView2 ProcessFailed kind=" + kind);
+            if (kind == 0)
+            {
+                ScheduleCleanSelfRestart("Panel WebView2 BrowserProcessExited");
+                return;
+            }
+            if (kind == 1 || kind == 2 || kind == 3)
+            {
+                try
+                {
+                    if (sender != null) sender.Reload();
+                    else if (_panelWv != null) _panelWv.Reload();
+                }
+                catch { }
+            }
+        }
+
+        private long MeasureWebView2SubtreePrivateBytes()
+        {
+            var childrenByParent = new Dictionary<uint, List<uint>>();
+            var exeNameByPid = new Dictionary<uint, string>();
+            IntPtr snap = Native.CreateToolhelp32Snapshot(Native.TH32CS_SNAPPROCESS, 0);
+            if (snap == IntPtr.Zero || snap == Native.INVALID_HANDLE_VALUE) return 0;
+            try
+            {
+                var pe = new PROCESSENTRY32();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (Native.Process32First(snap, ref pe))
+                {
+                    do
+                    {
+                        List<uint> list;
+                        if (!childrenByParent.TryGetValue(pe.th32ParentProcessID, out list))
+                        {
+                            list = new List<uint>();
+                            childrenByParent[pe.th32ParentProcessID] = list;
+                        }
+                        list.Add(pe.th32ProcessID);
+                        exeNameByPid[pe.th32ProcessID] = pe.szExeFile ?? "";
+                    }
+                    while (Native.Process32Next(snap, ref pe));
+                }
+            }
+            finally
+            {
+                try { Native.CloseHandle(snap); } catch { }
+            }
+
+            var visited = new HashSet<uint>();
+            var queue = new Queue<uint>();
+            queue.Enqueue(_myPid);
+            visited.Add(_myPid);
+            long totalBytes = 0;
+
+            while (queue.Count > 0)
+            {
+                uint cur = queue.Dequeue();
+                List<uint> kids;
+                if (!childrenByParent.TryGetValue(cur, out kids)) continue;
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    uint kid = kids[i];
+                    if (!visited.Add(kid)) continue;
+                    queue.Enqueue(kid);
+                    string nm;
+                    if (exeNameByPid.TryGetValue(kid, out nm) && nm.IndexOf("msedgewebview2", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        try
+                        {
+                            using (var proc = Process.GetProcessById((int)kid))
+                            {
+                                totalBytes += proc.PrivateMemorySize64;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            return totalBytes;
+        }
+
+        private void CheckWebViewMemoryWatchdog()
+        {
+            if (_internalDisposing || _memCheckInFlight || _hostPowerSuspended) return;
+            long now = NowMs();
+            if (now - _appStartedAtMs < 180000) return;
+            if (now - _lastMemCheckMs < 60000) return;
+            _lastMemCheckMs = now;
+            _memCheckInFlight = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    long totalBytes = 0;
+                    try { totalBytes = MeasureWebView2SubtreePrivateBytes(); } catch { }
+
+                    long totalMb = totalBytes / (1024L * 1024L);
+                    if (totalMb >= _wv2MaxPrivateMb)
+                    {
+                        _memHighStrikes += 1;
+                        Log("WARN: WebView2 subtree private memory=" + totalMb + " MB (limit=" + _wv2MaxPrivateMb + " MB, strike=" + _memHighStrikes + "/2)");
+                        if (_memHighStrikes >= 2)
+                        {
+                            try
+                            {
+                                if (_petWin != null && _petWin.IsHandleCreated && !_petWin.IsDisposed)
+                                {
+                                    _petWin.BeginInvoke((MethodInvoker)delegate
+                                    {
+                                        if (!_nativeDragging && !_internalDisposing)
+                                        {
+                                            ScheduleCleanSelfRestart("WebView2 memory watchdog (" + totalMb + " MB)");
+                                        }
+                                    });
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    else
+                    {
+                        _memHighStrikes = 0;
+                    }
+                }
+                finally
+                {
+                    _memCheckInFlight = false;
+                }
+            });
+        }
+
+        private void ScheduleCleanSelfRestart(string reason)
+        {
+            ScheduleCleanSelfRestart(reason, false);
+        }
+
+        private void ScheduleCleanSelfRestart(string reason, bool userInitiated)
+        {
+            if (IsQuitting || HasRecentIntentionalShutdownMarker()) return;
+            long now = NowMs();
+            if (!userInitiated && now - _lastSelfRestartMs < 60000) return;
+            _lastSelfRestartMs = now;
+
+            int restartCount = 0;
+            if (!userInitiated)
+            {
+                try
+                {
+                    string rawCnt = Environment.GetEnvironmentVariable("HAKIMI_WIN_RESTART_COUNT");
+                    int parsedCnt;
+                    if (!string.IsNullOrEmpty(rawCnt) && int.TryParse(rawCnt.Trim(), out parsedCnt)) restartCount = parsedCnt;
+                }
+                catch { }
+                // Reset rapid-crash restart counter after 10+ minutes of healthy uptime so 24/7 operation never permanently stalls
+                if (now - _appStartedAtMs >= 600000)
+                {
+                    restartCount = 0;
+                }
+                if (restartCount >= 5)
+                {
+                    Log("WARN: Skipping self-restart (" + reason + ") because restart cap (5) reached.");
+                    return;
+                }
+            }
+
+            try
+            {
+                string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                string cleanBaseDir = (_baseDir ?? "").TrimEnd('\\', '/');
+                string args = "--port " + _port.ToString(CultureInfo.InvariantCulture) + " --base-dir \"" + cleanBaseDir + "\" --restart-wait";
+                if (_companionPid > 0) args += " --companion-pid " + _companionPid.ToString(CultureInfo.InvariantCulture);
+                var psi = new ProcessStartInfo(exePath, args);
+                psi.UseShellExecute = false;
+                psi.WorkingDirectory = cleanBaseDir;
+                psi.CreateNoWindow = true;
+                psi.EnvironmentVariables["HAKIMI_WIN_RESTART_COUNT"] = userInitiated ? "0" : (restartCount + 1).ToString(CultureInfo.InvariantCulture);
+                psi.EnvironmentVariables["HAKIMI_GPU_ACCEL"] = _gpuAcceleration ? "1" : "0";
+                psi.EnvironmentVariables["HAKIMI_REOPEN_SETTINGS"] = (userInitiated && _isPanelOpen) ? "1" : "0";
+                if (psi.EnvironmentVariables.ContainsKey("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"))
+                {
+                    psi.EnvironmentVariables["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = StripWebView2GpuDisableFlags(psi.EnvironmentVariables["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]);
+                }
+                using (var replacement = Process.Start(psi))
+                {
+                    if (replacement == null) throw new InvalidOperationException("No replacement process was started.");
+                }
+                Log("Self-restarting floating-pet-win.exe cleanly (" + reason + ", restart #" + (userInitiated ? 0 : (restartCount + 1)) + ")");
+                Environment.ExitCode = 11;
+                _internalDisposing = true;
+                ExitThread();
+            }
+            catch (Exception ex)
+            {
+                Log("WARN: Clean self-restart failed: " + ex.Message);
             }
         }
 
@@ -1568,8 +2111,12 @@ namespace HakimiFloatingPetWin
         {
             if (!_isPanelOpen || !_panelWin.IsHandleCreated) return;
             if (!_lastPanelIgnoresMouse && IsLeftButtonDown()) return;
-            RECT pf;
-            if (!Native.GetWindowRect(_panelWin.Handle, out pf)) return;
+            if (!_panelBoundsValid)
+            {
+                if (!Native.GetWindowRect(_panelWin.Handle, out _panelBounds)) return;
+                _panelBoundsValid = true;
+            }
+            RECT pf = _panelBounds;
             int padX = ScalePx(PANEL_PAD_X, scale);
             int padT = ScalePx(PANEL_PAD_T, scale);
             int padB = ScalePx(PANEL_PAD_B, scale);
@@ -1586,24 +2133,19 @@ namespace HakimiFloatingPetWin
         {
             if (!_petWin.IsHandleCreated) return;
             Native.SetWindowPos(_petWin.Handle, Native.HWND_TOPMOST, x, y, w, h, Native.SWP_NOACTIVATE);
-            _petWin.SyncWebViewBounds();
         }
 
         private void MovePetWindowOrigin(int x, int y)
         {
             if (!_petWin.IsHandleCreated) return;
             Native.SetWindowPos(_petWin.Handle, IntPtr.Zero, x, y, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-            if (_petCtrl != null)
-            {
-                try { _petCtrl.NotifyParentWindowPositionChanged(); } catch { }
-            }
+            // OnLocationChanged already notifies WebView2 for this move.
         }
 
         private void SetPanelWindowPhysicalRect(int x, int y, int w, int h)
         {
             if (!_panelWin.IsHandleCreated) return;
             Native.SetWindowPos(_panelWin.Handle, Native.HWND_TOPMOST, x, y, w, h, Native.SWP_NOACTIVATE);
-            _panelWin.SyncWebViewBounds();
         }
 
         private void ShowPetWindowNoActivate()
@@ -1611,21 +2153,46 @@ namespace HakimiFloatingPetWin
             if (!_petWin.IsHandleCreated) return;
             Native.ShowWindow(_petWin.Handle, Native.SW_SHOWNOACTIVATE);
             Native.SetWindowPos(_petWin.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
-            if (_petCtrl != null) { try { _petCtrl.put_IsVisible(true); } catch { } }
+            if (_petCtrl != null && !_hostPowerSuspended) { try { _petCtrl.put_IsVisible(true); } catch { } }
             _isShowingOnScreen = true;
+            _lastIdleGeometryAt = 0;
+            NotifyPetHostSuspended(_hostPowerSuspended || _isOrbMode);
+            UpdateFastTimerPace(true);
+        }
+
+        private void TrimWorkingSetAsync()
+        {
+            long now = NowMs();
+            if (now - _lastWsTrimMs < 30000) return;
+            _lastWsTrimMs = now;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    Native.SetProcessWorkingSetSize(Native.GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+                }
+                catch { }
+            });
         }
 
         private void HidePetWindow()
         {
             if (!_petWin.IsHandleCreated) return;
+            NotifyPetHostSuspended(true);
             if (_petCtrl != null) { try { _petCtrl.put_IsVisible(false); } catch { } }
             Native.ShowWindow(_petWin.Handle, Native.SW_HIDE);
             _isShowingOnScreen = false;
+            if (!_isPanelOpen && _fastTimer != null)
+            {
+                try { _fastTimer.Stop(); } catch { }
+            }
+            TrimWorkingSetAsync();
         }
 
         private void ShowPanelWindow()
         {
             if (!_panelWin.IsHandleCreated) return;
+            _panelBoundsValid = false;
             SetPanelIgnoresMouse(false);
             PositionPanelNearPet();
             if (_panelCtrl != null) { try { _panelCtrl.put_IsVisible(true); } catch { } }
@@ -1633,6 +2200,7 @@ namespace HakimiFloatingPetWin
             Native.SetWindowPos(_panelWin.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_SHOWWINDOW);
             Native.SetForegroundWindow(_panelWin.Handle);
             if (_panelCtrl != null) { try { _panelCtrl.MoveFocus(0); } catch { } }
+            if (!_hostPowerSuspended) UpdateFastTimerPace(true);
         }
 
         private void HidePanelWindow()
@@ -1641,10 +2209,15 @@ namespace HakimiFloatingPetWin
             SetPanelIgnoresMouse(false);
             if (_panelCtrl != null) { try { _panelCtrl.put_IsVisible(false); } catch { } }
             Native.ShowWindow(_panelWin.Handle, Native.SW_HIDE);
+            if (!_isShowingOnScreen && _fastTimer != null)
+            {
+                try { _fastTimer.Stop(); } catch { }
+            }
         }
 
         private void OnPetDpiChanged()
         {
+            _cachedDpiScaleAt = 0;
             try
             {
                 RECT r;
@@ -1727,7 +2300,7 @@ namespace HakimiFloatingPetWin
             zone = new RECT();
             try
             {
-                if (!_compRectValid || NowMs() < _composerSnapCooldownUntil) return false;
+                if (!_cdpConnected || !_compRectValid || NowMs() < _composerSnapCooldownUntil) return false;
                 IntPtr agyHwnd;
                 RECT agyR;
                 HashSet<uint> agyPids;
@@ -1832,7 +2405,7 @@ namespace HakimiFloatingPetWin
             _nativeDragging = false;
             _dragSawNativeBtnDown = false;
             _hasStrollSub = false;
-            bool didSnapComposer = _dragNearComposer && _hasDragSnapZone && !_isOrbMode;
+            bool didSnapComposer = _cdpConnected && _dragNearComposer && _hasDragSnapZone && !_isOrbMode;
             int snapPct = _dragSnapRelPct;
             _hasDragSnapZone = false;
             _dragNearComposer = false;
@@ -1957,16 +2530,73 @@ namespace HakimiFloatingPetWin
             );
         }
 
+        private void UpdateFastTimerPace(bool active)
+        {
+            if (_fastTimer == null) return;
+            if (_hostPowerSuspended || (!_isShowingOnScreen && !_isPanelOpen))
+            {
+                if (_fastTimer.Enabled)
+                {
+                    try { _fastTimer.Stop(); } catch { }
+                }
+                return;
+            }
+            int targetMs = active ? 8 : 33;
+            if (_fastTimer.Interval != targetMs)
+            {
+                _fastTimer.Interval = targetMs;
+            }
+            if (!_fastTimer.Enabled)
+            {
+                try { _fastTimer.Start(); } catch { }
+            }
+        }
+
+        private double GetCachedPetDpiScale()
+        {
+            long now = NowMs();
+            if (_cachedDpiScaleAt == 0 || now - _cachedDpiScaleAt >= 2000)
+            {
+                _cachedDpiScale = Native.GetDpiScale(_petWin.Handle);
+                _cachedDpiScaleAt = now;
+            }
+            return _cachedDpiScale > 0 ? _cachedDpiScale : 1.0;
+        }
+
         private void FastMotionTick()
         {
             try
             {
-                if (!_isShowingOnScreen || !_petWin.IsHandleCreated) return;
+                if (!_isShowingOnScreen || !_petWin.IsHandleCreated)
+                {
+                    UpdateFastTimerPace(false);
+                    return;
+                }
+                POINT m;
+                if (!Native.GetCursorPos(out m)) return;
+                long nowIdleMs = NowMs();
+                if (m.X != _lastMotionCursorX || m.Y != _lastMotionCursorY)
+                {
+                    _lastMotionCursorX = m.X;
+                    _lastMotionCursorY = m.Y;
+                    _lastMotionMoveMs = nowIdleMs;
+                }
+                bool cursorMovingInside = _wasInsideWin && (nowIdleMs - _lastMotionMoveMs < 240);
+                bool highRate = _nativeDragging || _dragArmed || _nativeStrolling || _landCoastActive ||
+                    _sideDockAnimActive || _wandActive || cursorMovingInside || _isPanelOpen;
+                UpdateFastTimerPace(highRate);
+                if (!highRate && _lastIgnoresMouse && string.IsNullOrEmpty(_sideDockEdge))
+                {
+                    if (m.X == _lastIdleCursor.X && m.Y == _lastIdleCursor.Y &&
+                        nowIdleMs - _lastIdleGeometryAt < 250) return;
+                    _lastIdleCursor = m;
+                    _lastIdleGeometryAt = nowIdleMs;
+                }
+                else _lastIdleGeometryAt = 0;
+
                 RECT f;
                 if (!Native.GetWindowRect(_petWin.Handle, out f)) return;
-                double scale = Native.GetDpiScale(_petWin.Handle);
-                POINT m;
-                Native.GetCursorPos(out m);
+                double scale = GetCachedPetDpiScale();
                 if (_isPanelOpen) SyncPanelHitTestAtPoint(m, scale);
 
                 // Native 120Hz drag auto-promotion: if cursor pressed on Hakimi and moved >=4.5px,
@@ -2048,7 +2678,6 @@ namespace HakimiFloatingPetWin
                         }
                         return;
                     }
-                    long nowIdleMs = NowMs();
                     if (nowIdleMs - _lastIdleHitCheckMs < 18) return;
                     _lastIdleHitCheckMs = nowIdleMs;
                     if (!_lastIgnoresMouse && IsLeftButtonDown()) return;
@@ -2324,8 +2953,8 @@ namespace HakimiFloatingPetWin
                     }
                 }
 
-                // 120Hz frame-rate-independent 2D native stroll with 4-border bounce
-                if (_nativeStrolling && !_isOrbMode && string.IsNullOrEmpty(_sideDockEdge))
+                // 120Hz frame-rate-independent 2D native stroll with 4-border bounce (paused while settings panel is open)
+                if (_nativeStrolling && !_isPanelOpen && !_isOrbMode && string.IsNullOrEmpty(_sideDockEdge))
                 {
                     long nowStroll = NowMs();
                     double dtSec = _lastStrollTickMs > 0
@@ -2404,6 +3033,7 @@ namespace HakimiFloatingPetWin
                     {
                         _wasInsideWin = false;
                         _probeHitPending = false;
+                        UpdateFastTimerPace(_nativeDragging || _dragArmed || _nativeStrolling || _landCoastActive || _sideDockAnimActive || _wandActive || _isPanelOpen);
                         EvalPetJs("window.__petNativeLeave && window.__petNativeLeave();");
                     }
                     return;
@@ -2413,6 +3043,12 @@ namespace HakimiFloatingPetWin
                 double relTopY = (m.Y - f.Top) / scale;
                 bool syncFirstEntry = !_wasInsideWin;
                 _wasInsideWin = true;
+                if (syncFirstEntry) UpdateFastTimerPace(true);
+                // Compare local coordinates, not screen coordinates. A cel or a hover
+                // control can change underneath a stationary mouse.
+                long nowProbeMs = NowMs();
+                if (!syncFirstEntry && !_nativeStrolling && relTopX == _lastProbeMouseX &&
+                    relTopY == _lastProbeMouseY && nowProbeMs - _probeHitLastSent < 80) return;
                 bool syncHit = CheckSyncAlphaMask(relTopX, relTopY, f.Width / scale, f.Height / scale);
                 if (syncFirstEntry)
                 {
@@ -2423,7 +3059,6 @@ namespace HakimiFloatingPetWin
                     // Instant 0ms synchronous wake-up when cursor moves from transparent margin onto Hakimi's opaque body
                     SetWinIgnoresMouse(false);
                 }
-                long nowProbeMs = NowMs();
                 if (_probeHitPending && nowProbeMs - _probeHitLastSent > 320)
                 {
                     _probeHitPending = false;
@@ -2432,6 +3067,8 @@ namespace HakimiFloatingPetWin
                 {
                     _probeHitLastAt = nowProbeMs;
                     _probeHitLastSent = nowProbeMs;
+                    _lastProbeMouseX = relTopX;
+                    _lastProbeMouseY = relTopY;
                     _probeHitPending = true;
                     try
                     {
@@ -2455,18 +3092,52 @@ namespace HakimiFloatingPetWin
         {
             bestHwnd = IntPtr.Zero;
             bestRect = new RECT();
-            agyPids = new HashSet<uint>();
-            try
+            long now = NowMs();
+
+            // Window selection and process discovery have different lifetimes. Check
+            // ownership on every cache hit (HWNDs can be recycled), and refresh bounds
+            // immediately even while the PID set is cached.
+            IntPtr foreground = Native.GetForegroundWindow();
+            bool sameForeground = foreground == _cachedAgyForeground;
+            _cachedAgyForeground = foreground;
+            long age = now - _cachedAgyScanAt;
+            bool fresh = _cachedAgyScanAt > 0 && sameForeground && age >= 0 && age < (_cachedAgyPids.Count == 0 ? 800 : 3500);
+            if (!fresh)
             {
-                var procs = Process.GetProcessesByName("Antigravity");
-                foreach (var p in procs)
+                var next = new HashSet<uint>();
+                try
                 {
-                    try { agyPids.Add((uint)p.Id); } catch { }
-                    finally { try { p.Dispose(); } catch { } }
+                    foreach (var p in Process.GetProcessesByName("Antigravity"))
+                    {
+                        try { next.Add((uint)p.Id); } catch { }
+                        finally { p.Dispose(); }
+                    }
+                    _cachedAgyPids = next;
+                    _cachedAgyScanAt = now;
+                }
+                catch { }
+            }
+            agyPids = _cachedAgyPids;
+            if (agyPids.Count == 0)
+            {
+                _cachedAgyHwnd = IntPtr.Zero;
+                return false;
+            }
+            if (fresh && _cachedAgyHwnd != IntPtr.Zero && Native.IsWindowVisible(_cachedAgyHwnd) &&
+                !Native.IsIconic(_cachedAgyHwnd))
+            {
+                uint owner;
+                Native.GetWindowThreadProcessId(_cachedAgyHwnd, out owner);
+                RECT cr;
+                if (agyPids.Contains(owner) &&
+                    (Native.DwmGetWindowAttribute(_cachedAgyHwnd, Native.DWMWA_EXTENDED_FRAME_BOUNDS, out cr, Marshal.SizeOf(typeof(RECT))) == 0 ||
+                    Native.GetWindowRect(_cachedAgyHwnd, out cr)) && cr.Width >= 360 && cr.Height >= 260)
+                {
+                    bestHwnd = _cachedAgyHwnd;
+                    bestRect = cr;
+                    return true;
                 }
             }
-            catch { }
-            if (agyPids.Count == 0) return false;
 
             IntPtr foundHwnd = IntPtr.Zero;
             RECT foundRect = new RECT();
@@ -2502,6 +3173,7 @@ namespace HakimiFloatingPetWin
 
             bestHwnd = foundHwnd;
             bestRect = foundRect;
+            _cachedAgyHwnd = foundHwnd;
             return foundHwnd != IntPtr.Zero;
         }
 
@@ -2539,6 +3211,8 @@ namespace HakimiFloatingPetWin
         {
             bool next = _isOrbMode ? false : open;
             _isPanelOpen = next;
+            _lastStrollTickMs = _isPanelOpen ? 0 : NowMs();
+            EvalPetJs("window.__petPanelOpenChanged && window.__petPanelOpenChanged(" + (_isPanelOpen ? "true" : "false") + ");");
             PostCompanion("/api/panel-state", "{\"open\":" + (next ? "true" : "false") + "}");
             if (_isPanelOpen) ShowPanelWindow();
             else HidePanelWindow();
@@ -2636,6 +3310,7 @@ namespace HakimiFloatingPetWin
             {
                 var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + pathname);
                 req.Proxy = null;
+                req.AllowAutoRedirect = false;
                 req.Method = "POST";
                 req.ContentType = "application/json";
                 req.Timeout = timeoutMs;
@@ -2643,14 +3318,18 @@ namespace HakimiFloatingPetWin
                 byte[] data = Encoding.UTF8.GetBytes(jsonBody ?? "{}");
                 req.ContentLength = data.Length;
                 using (var s = req.GetRequestStream()) s.Write(data, 0, data.Length);
-                using (var resp = req.GetResponse()) { }
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    if (resp.StatusCode != HttpStatusCode.OK)
+                        Log("WARN: " + pathname + " returned HTTP " + (int)resp.StatusCode + ".");
+                }
             }
-            catch { }
+            catch (Exception ex) { Log("WARN: " + pathname + " failed during quit: " + ex.Message); }
         }
 
         private void QuitPetFromUser()
         {
-            if (_userQuitRequested) return;
+            if (IsQuitting) return;
             _userQuitRequested = true;
             _petEnabledOverall = false;
             _isPetVisible = false;
@@ -2662,8 +3341,8 @@ namespace HakimiFloatingPetWin
                 if (_trayIcon != null) _trayIcon.Visible = false;
             }
             catch { }
-            Log("User requested pet quit; syncing visible=false to companion.");
-            PostCompanionSync("/api/pet-toggle", "{\"visible\":false}", 900);
+            Log("User requested pet quit; syncing visible=false (quitHost=true) to companion.");
+            PostCompanionSync("/api/pet-toggle", "{\"visible\":false,\"quitHost\":true}", 900);
             Environment.ExitCode = 0;
             ExitThread();
         }
@@ -2699,13 +3378,12 @@ namespace HakimiFloatingPetWin
             try
             {
                 string prefsPath = Path.Combine(_baseDir, "prefs.json");
-                if (!File.Exists(prefsPath)) return;
                 DateTime mtime = File.GetLastWriteTimeUtc(prefsPath);
-                if (mtime <= _lastPrefsWriteUtc) return;
-                _lastPrefsWriteUtc = mtime;
+                if (mtime == _lastPrefsWriteUtc || mtime.Year <= 1601) return;
                 string raw = File.ReadAllText(prefsPath, Encoding.UTF8);
                 var obj = _json.DeserializeObject(raw) as Dictionary<string, object>;
                 if (obj == null) return;
+                _lastPrefsWriteUtc = mtime;
                 object v;
                 if (obj.TryGetValue("language", out v) && v is string && !string.IsNullOrEmpty((string)v))
                 {
@@ -2719,14 +3397,14 @@ namespace HakimiFloatingPetWin
                 {
                     _boundToAgy = (bool)v;
                 }
+                if (obj.TryGetValue("autoExitWithAgy", out v) && v is bool)
+                {
+                    _autoExitWithAgy = (bool)v;
+                }
                 if (obj.TryGetValue("petDockMode", out v) && v is string)
                 {
                     string dm = (string)v;
                     _petDockMode = string.Equals(dm, "composer", StringComparison.OrdinalIgnoreCase) ? "composer" : "desktop";
-                }
-                if (obj.TryGetValue("language", out v) && v is string && !string.IsNullOrEmpty((string)v))
-                {
-                    _lang = (string)v;
                 }
                 if (obj.TryGetValue("bgEnabled", out v) && v is bool)
                 {
@@ -2736,7 +3414,18 @@ namespace HakimiFloatingPetWin
                 {
                     _petEnabledOverall = (bool)v;
                 }
-                bool nextFloat = _petEnabledOverall && !string.Equals(_petDockMode, "composer", StringComparison.OrdinalIgnoreCase);
+                if (obj.TryGetValue("gpuAcceleration", out v) && v is bool)
+                {
+                    bool nextGpu = (bool)v;
+                    if (nextGpu != _gpuAcceleration)
+                    {
+                        _gpuAcceleration = nextGpu;
+                        Log("GPU acceleration preference changed to " + (_gpuAcceleration ? "ON" : "OFF") + "; restarting host cleanly.");
+                        ScheduleCleanSelfRestart("gpu-mode-toggle", true);
+                        return;
+                    }
+                }
+                bool nextFloat = ShouldFloatOnDesktop();
                 object popObj;
                 if (nextFloat && obj.TryGetValue("popOutAt", out popObj) && popObj is Dictionary<string, object>)
                 {
@@ -2775,9 +3464,10 @@ namespace HakimiFloatingPetWin
                         return;
                     }
                 }
-                if (nextFloat != _isPetVisible)
+                bool wantOrb = !nextFloat && !_petEnabledOverall && (_cdpStateKnown && !_cdpConnected);
+                if (nextFloat != _isPetVisible || wantOrb != _isOrbMode)
                 {
-                    ApplyVisibility(nextFloat, false, nextFloat);
+                    ApplyVisibility(nextFloat, wantOrb, nextFloat);
                 }
                 UpdateTrayMenuText();
             }
@@ -2818,61 +3508,354 @@ namespace HakimiFloatingPetWin
             UpdateTrayMenuText();
         }
 
-        private void CheckCompanionLiveness()
+        private static bool TryReadCompanionHealth(Dictionary<string, object> health, out int pid)
         {
-            if (_companionPid <= 0) return;
-            long now = NowMs();
-            if (now - _lastHealthCheckMs < 3500 || _healthProbeInFlight) return;
-            _lastHealthCheckMs = now;
-            bool parentAlive = false;
+            pid = 0;
+            object value;
+            if (health == null || !health.TryGetValue("ok", out value) || !(value is bool) || !(bool)value ||
+                GetString(health, "platform") != "win32" ||
+                !health.TryGetValue("version", out value) || string.IsNullOrWhiteSpace(value as string) ||
+                !health.TryGetValue("cdpConnected", out value) || !(value is bool)) return false;
+            string mode = GetString(health, "petHostMode");
+            if (mode != "native" && mode != "embedded") return false;
+
+            // Earlier releases served the same health document without a PID.
+            if (!health.TryGetValue("pid", out value)) return true;
+            if (!(value is int) || (int)value <= 0) return false;
+            pid = (int)value;
+            return true;
+        }
+
+        private bool ProbeCompanionHealth(int timeoutMs)
+        {
+            Dictionary<string, object> health;
+            int pid;
             try
             {
-                using (var p = Process.GetProcessById(_companionPid))
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + "/health");
+                req.Proxy = null;
+                req.AllowAutoRedirect = false;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                // ReadWriteTimeout applies to each read separately. Bound the whole probe too.
+                using (var deadline = new System.Threading.Timer(delegate { try { req.Abort(); } catch { } },
+                    null, timeoutMs, Timeout.Infinite))
+                using (var resp = (HttpWebResponse)req.GetResponse())
                 {
-                    parentAlive = !p.HasExited;
-                }
-            }
-            catch { parentAlive = false; }
-            if (parentAlive)
-            {
-                _healthFailCount = 0;
-                return;
-            }
-            // Parent PID exited: verify if another companion instance is serving /health before quitting
-            _healthProbeInFlight = true;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                bool ok = false;
-                try
-                {
-                    var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + "/health");
-                    req.Proxy = null;
-                    req.Timeout = 1500;
-                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    const int maxChars = 256 * 1024;
+                    if (resp.StatusCode != HttpStatusCode.OK || resp.ContentLength > maxChars * 4) return false;
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     {
-                        ok = ((int)resp.StatusCode == 200);
+                        var body = new StringBuilder();
+                        var buffer = new char[4096];
+                        int count;
+                        while ((count = sr.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            if (body.Length + count > maxChars) return false;
+                            body.Append(buffer, 0, count);
+                        }
+                        health = new JavaScriptSerializer().DeserializeObject(body.ToString()) as Dictionary<string, object>;
                     }
                 }
-                catch { ok = false; }
-                _healthProbeInFlight = false;
-                if (ok) { _healthFailCount = 0; return; }
-                _healthFailCount++;
-                if (_healthFailCount >= 3)
+                if (!TryReadCompanionHealth(health, out pid) || pid == _myPid) return false;
+            }
+            catch (WebException ex)
+            {
+                if (ex.Response != null) ex.Response.Close();
+                return false;
+            }
+            catch { return false; }
+
+            if (IsQuitting) return false;
+            if (pid != _companionPid)
+            {
+                if (pid > 0) Log("Adopted live companion PID=" + pid + " (previous PID=" + _companionPid + ").");
+                else Log("Legacy companion health response has no PID. Clearing stale PID=" + _companionPid + ".");
+                _companionPid = pid;
+            }
+            object autoExit;
+            if (health.TryGetValue("autoExitWithAgy", out autoExit) && autoExit is bool)
+                _autoExitWithAgy = (bool)autoExit;
+            _healthFailCount = 0;
+            _companionReviveConsecutiveFails = 0;
+            _companionReviveCooldownUntilMs = 0;
+            try
+            {
+                if (_petWin != null && _petWin.IsHandleCreated && !_petWin.IsDisposed)
                 {
-                    Log("Companion unreachable after parent exit; shutting down cleanly.");
-                    _companionShutdown = true;
-                    Environment.ExitCode = 9;
-                    try { _petWin.BeginInvoke((Action)delegate { ExitThread(); }); } catch { }
+                    _petWin.BeginInvoke((Action)delegate
+                    {
+                        if (IsQuitting) return;
+                        try { CheckAntigravityCdpAndNotify(health); }
+                        catch (Exception ex) { Log("WARN: CDP status update failed: " + ex.Message); }
+                    });
                 }
+            }
+            catch (InvalidOperationException) { } // Window closed between the check and BeginInvoke.
+            return true;
+        }
+
+        private bool HasRecentIntentionalShutdownMarker()
+        {
+            try
+            {
+                string markerPath = Path.Combine(_baseDir, ".companion-shutdown");
+                if (!File.Exists(markerPath)) return false;
+                long nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                long markerTs = 0;
+                try
+                {
+                    string raw = File.ReadAllText(markerPath, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        if (raw.StartsWith("{"))
+                        {
+                            var obj = new JavaScriptSerializer().DeserializeObject(raw) as Dictionary<string, object>;
+                            object tsObj;
+                            if (obj != null && obj.TryGetValue("ts", out tsObj) && tsObj != null)
+                            {
+                                markerTs = Convert.ToInt64(tsObj, CultureInfo.InvariantCulture);
+                            }
+                        }
+                        else
+                        {
+                            long parsedTs;
+                            if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedTs))
+                            {
+                                markerTs = parsedTs;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                if (markerTs > 0 && Math.Abs(nowUnixMs - markerTs) <= 35000) return true;
+                DateTime mtimeUtc = File.GetLastWriteTimeUtc(markerPath);
+                if (Math.Abs((DateTime.UtcNow - mtimeUtc).TotalSeconds) <= 35.0) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private bool IsAnyAntigravityRunning()
+        {
+            try
+            {
+                var procs = Process.GetProcessesByName("Antigravity");
+                bool any = procs != null && procs.Length > 0;
+                if (procs != null)
+                {
+                    foreach (var p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+                return any;
+            }
+            catch
+            {
+                return true; // Fail safe: do not falsely claim Antigravity exited
+            }
+        }
+
+        private string ResolveNodeExecutable()
+        {
+            try
+            {
+                string[] candidates = new string[]
+                {
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"nodejs\node.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"nodejs\node.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\nodejs\node.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\DevCLI\node\node.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".volta\bin\node.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"nvm\current\node.exe")
+                };
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    if (!string.IsNullOrEmpty(candidates[i]) && File.Exists(candidates[i])) return candidates[i];
+                }
+            }
+            catch { }
+            return "node.exe";
+        }
+
+        private bool StopRecoveryIfRequested(bool checkAntigravity)
+        {
+            if (IsQuitting) return true;
+            if (HasRecentIntentionalShutdownMarker())
+                Log("Companion stopped intentionally. Closing pet host.");
+            else if (checkAntigravity && _autoExitWithAgy && !IsAnyAntigravityRunning())
+                Log("Companion exited with autoExitWithAgy=true and Antigravity closed. Closing pet host.");
+            else
+                return false;
+
+            // SyncBindingTick runs on the UI thread and owns WinForms shutdown.
+            _companionShutdown = true;
+            return true;
+        }
+
+        private bool CompanionPortOccupied()
+        {
+            // An unresponsive HTTP server can still own the port. Starting another Node would
+            // only create a duplicate. Never trust a stale/reused PID as proof of liveness.
+            try
+            {
+                var properties = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties();
+                foreach (var ep in properties.GetActiveTcpListeners())
+                {
+                    if (ep.Port == _port && (ep.Address.Equals(IPAddress.Loopback) ||
+                        ep.Address.Equals(IPAddress.Any) || ep.Address.Equals(IPAddress.IPv6Any))) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private Process StartCompanionRecovery(string exe, string args)
+        {
+            var psi = new ProcessStartInfo(exe, args);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WorkingDirectory = _baseDir;
+            psi.EnvironmentVariables["HAKIMI_PORT"] = _port.ToString(CultureInfo.InvariantCulture);
+            psi.EnvironmentVariables["HAKIMI_WIN_WATCHDOG"] = "1";
+            psi.EnvironmentVariables.Remove("HAKIMI_WIN_RESTART_COUNT");
+            if (StopRecoveryIfRequested(true)) return null;
+            return Process.Start(psi);
+        }
+
+        private bool TryReviveCompanion()
+        {
+            if (StopRecoveryIfRequested(true)) return false;
+            string startPs1 = Path.Combine(_baseDir, "start-windows.ps1");
+            if (File.Exists(startPs1))
+            {
+                bool timedOut = false;
+                try
+                {
+                    using (var p = StartCompanionRecovery("powershell.exe",
+                        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + startPs1 + "\" -CompanionOnly"))
+                    {
+                        if (p == null) return false;
+                        var wait = Stopwatch.StartNew();
+                        while (!p.WaitForExit(500))
+                        {
+                            if (StopRecoveryIfRequested(false)) return false;
+                            if (wait.ElapsedMilliseconds >= 16000)
+                            {
+                                timedOut = true;
+                                Log("WARN: start-windows.ps1 still running after 16s. Deferring direct fallback.");
+                                break;
+                            }
+                        }
+                        if (!timedOut && p.ExitCode != 0) Log("WARN: start-windows.ps1 exited with code=" + p.ExitCode);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("WARN: start-windows.ps1 companion revival failed: " + ex.Message);
+                }
+                if (StopRecoveryIfRequested(false)) return false;
+                if (ProbeCompanionHealth(2500)) return true;
+                if (timedOut || CompanionPortOccupied()) return false;
+            }
+
+            string companionJs = Path.Combine(_baseDir, "loop-companion.mjs");
+            if (!File.Exists(companionJs) || StopRecoveryIfRequested(true)) return false;
+            using (var child = StartCompanionRecovery(ResolveNodeExecutable(), "\"" + companionJs + "\""))
+            {
+                if (child == null) return false;
+                var wait = Stopwatch.StartNew();
+                do
+                {
+                    bool exited = child.WaitForExit(350);
+                    if (StopRecoveryIfRequested(false)) return false;
+                    if (ProbeCompanionHealth(1500)) return true;
+                    if (exited)
+                    {
+                        Log("WARN: Direct node.exe companion exited with code=" + child.ExitCode);
+                        return false;
+                    }
+                }
+                while (wait.ElapsedMilliseconds < 10000);
+            }
+            return false;
+        }
+
+        private bool CanAttemptRecovery(long now)
+        {
+            if (now < _companionReviveCooldownUntilMs) return false;
+            _companionReviveHistory.RemoveAll(delegate(long attempt) { return now - attempt >= 600000; });
+            int count = _companionReviveHistory.Count;
+            return count < 5 && (count == 0 || now - _companionReviveHistory[count - 1] >= 15000);
+        }
+
+        private void CheckCompanionWorker()
+        {
+            if (IsQuitting || ProbeCompanionHealth(2500)) return;
+            if (StopRecoveryIfRequested(false)) return;
+            if (++_healthFailCount < 3) return;
+            long now = _watchdogClock.ElapsedMilliseconds;
+            if (CompanionPortOccupied() || StopRecoveryIfRequested(true) || !CanAttemptRecovery(now)) return;
+
+            _companionReviveHistory.Add(now);
+            Log("Companion unreachable (last PID=" + _companionPid + "). Attempting automatic revival (#" +
+                _companionReviveHistory.Count + "/5).");
+            bool revived = false;
+            try { revived = TryReviveCompanion(); }
+            catch (Exception ex) { Log("WARN: Companion revival failed: " + ex.Message); }
+            if (StopRecoveryIfRequested(false)) return;
+            if (revived)
+            {
+                Log("Companion revived automatically (pid=" + _companionPid + ").");
+                return;
+            }
+
+            _companionReviveConsecutiveFails++;
+            Log("WARN: Companion auto-revival failed (consecutive=" + _companionReviveConsecutiveFails + "/3).");
+            if (_companionReviveConsecutiveFails >= 3)
+            {
+                // Keep the pet and health checks alive while waiting out the cooldown.
+                _companionReviveCooldownUntilMs = _watchdogClock.ElapsedMilliseconds + 600000;
+                _companionReviveConsecutiveFails = 0;
+                Log("WARN: Pausing automatic revival for 10 minutes. Continuing health probes.");
+            }
+        }
+
+        private void CheckCompanionLiveness()
+        {
+            long now = _watchdogClock.ElapsedMilliseconds;
+            if (IsQuitting || now - _lastHealthCheckMs < 3500 ||
+                Interlocked.CompareExchange(ref _healthProbeInFlight, 1, 0) != 0) return;
+            _lastHealthCheckMs = now;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { CheckCompanionWorker(); }
+                catch (Exception ex) { Log("WARN: Companion health check failed: " + ex.Message); }
+                finally { Interlocked.Exchange(ref _healthProbeInFlight, 0); }
             });
         }
 
-        private void CheckAntigravityCdpAndNotify()
+        private void CheckAntigravityCdpAndNotify(Dictionary<string, object> health)
         {
-            long now = NowMs();
-            if (now - _lastCdpProbeMs < 3500 || _cdpProbeInFlight) return;
-            _lastCdpProbeMs = now;
+            bool cdpOk = (bool)health["cdpConnected"];
+            bool autoAttachOn = GetBool(health, "autoAttachTheme", true);
+            string splashM = GetString(health, "splashMode");
+            if (string.IsNullOrEmpty(splashM)) splashM = _splashMode;
 
+            bool splashChanged = (_splashMode != splashM);
+            _autoAttachTheme = autoAttachOn;
+            _splashMode = splashM;
+            ApplyCdpConnectionState(cdpOk);
+            if (splashChanged) UpdateTrayMenuText();
+
+            long curMs = NowMs();
+            if (cdpOk || !_bgEnabled)
+            {
+                _noCdpFirstSeenMs = 0;
+                if (cdpOk) _lastNotifiedNoCdpHwnd = IntPtr.Zero;
+                return;
+            }
             IntPtr agyHwnd;
             RECT agyRect;
             HashSet<uint> agyPids;
@@ -2882,114 +3865,54 @@ namespace HakimiFloatingPetWin
                 _noCdpFirstSeenMs = 0;
                 _lastNotifiedNoCdpHwnd = IntPtr.Zero;
             }
-
-            _cdpProbeInFlight = true;
-            IntPtr capturedHwnd = agyHwnd;
-            bool capturedHasWin = hasAgyWin;
-            ThreadPool.QueueUserWorkItem(delegate
+            if (!hasAgyWin) return;
+            if (_noCdpFirstSeenMs == 0)
             {
-                bool gotHealth = false;
-                bool cdpOk = false;
-                bool autoAttachOn = true;
-                string splashM = _splashMode;
-                try
-                {
-                    var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + "/health");
-                    req.Proxy = null;
-                    req.Timeout = 1400;
-                    using (var resp = (HttpWebResponse)req.GetResponse())
-                    {
-                        if ((int)resp.StatusCode == 200)
-                        {
-                            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                            {
-                                string body = sr.ReadToEnd();
-                                gotHealth = true;
-                                var h = _json.DeserializeObject(body) as Dictionary<string, object>;
-                                object cdpVal;
-                                if (h != null && h.TryGetValue("cdpConnected", out cdpVal) && cdpVal is bool)
-                                {
-                                    cdpOk = (bool)cdpVal;
-                                }
-                                object aaVal;
-                                if (h != null && h.TryGetValue("autoAttachTheme", out aaVal) && aaVal is bool)
-                                {
-                                    autoAttachOn = (bool)aaVal;
-                                }
-                                object smVal;
-                                if (h != null && h.TryGetValue("splashMode", out smVal) && smVal is string)
-                                {
-                                    splashM = (string)smVal;
-                                }
-                            }
-                        }
-                    }
-                }
-                catch { gotHealth = false; }
-                _cdpProbeInFlight = false;
-                if (!gotHealth || _petWin == null || _petWin.IsDisposed || !_petWin.IsHandleCreated) return;
-                try
-                {
-                    _petWin.BeginInvoke((Action)delegate
-                    {
-                        bool changed = (_cdpConnected != cdpOk) || (_splashMode != splashM);
-                        _cdpConnected = cdpOk;
-                        _autoAttachTheme = autoAttachOn;
-                        _splashMode = splashM;
-                        if (changed) UpdateTrayMenuText();
-
-                        long curMs = NowMs();
-                        if (!capturedHasWin || cdpOk || !_bgEnabled)
-                        {
-                            _noCdpFirstSeenMs = 0;
-                            if (cdpOk) _lastNotifiedNoCdpHwnd = IntPtr.Zero;
-                            return;
-                        }
-                        if (_noCdpFirstSeenMs == 0)
-                        {
-                            _noCdpFirstSeenMs = curMs;
-                            return;
-                        }
-                        // When autoAttachTheme is ON, give loop-companion ~18s to auto-relaunch silently before showing fallback balloon
-                        long notifyDelayMs = _autoAttachTheme ? 18000 : 8000;
-                        if (curMs - _noCdpFirstSeenMs >= notifyDelayMs &&
-                            capturedHwnd != IntPtr.Zero &&
-                            capturedHwnd != _lastNotifiedNoCdpHwnd &&
-                            curMs - _lastRelaunchReqMs > 18000 &&
-                            _trayIcon != null)
-                        {
-                            _lastNotifiedNoCdpHwnd = capturedHwnd;
-                            string title = PickLang(
-                                "哈基米主题未挂载（检测到 Antigravity 更新/普通启动）",
-                                "哈基米主題未掛載（偵測到 Antigravity 更新/一般啟動）",
-                                "Hakimi Theme Not Mounted (Antigravity Updated / Normal Launch)",
-                                "ハキミテーマ未接続（Antigravity 更新/通常起動を検知）",
-                                "하키미 테마 미연결 (Antigravity 업데이트/일반 실행 감지)"
-                            );
-                            string text = PickLang(
-                                "点击此通知立即以主题模式重启 Antigravity，恢复 4K 壁纸与侧边栏按钮 ✨（也可随时右键右下角托盘星标启用）",
-                                "點擊此通知立即以主題模式重啟 Antigravity，恢復 4K 桌布與側邊欄按鈕 ✨（也可隨時右鍵右下角系統匣星標啟用）",
-                                "Click this notification to relaunch Antigravity in Theme Mode & restore 4K wallpaper + sidebar buttons ✨",
-                                "この通知をクリックするとテーマモードで Antigravity を再起動し、4K壁紙とサイドバーボタンを復元します ✨",
-                                "이 알림을 클릭하면 테마 모드로 Antigravity를 재시작하여 4K 배경과 사이드바 버튼을 복원합니다 ✨"
-                            );
-                            _trayIcon.ShowBalloonTip(10000, title, text, ToolTipIcon.Info);
-                            Log("Shown no-CDP recovery balloon tip for Antigravity hwnd=" + capturedHwnd);
-                        }
-                    });
-                }
-                catch { }
-            });
+                _noCdpFirstSeenMs = curMs;
+                return;
+            }
+            // When autoAttachTheme is ON, give loop-companion ~18s to auto-relaunch silently before showing fallback balloon
+            long notifyDelayMs = _autoAttachTheme ? 18000 : 8000;
+            if (curMs - _noCdpFirstSeenMs >= notifyDelayMs &&
+                agyHwnd != IntPtr.Zero &&
+                agyHwnd != _lastNotifiedNoCdpHwnd &&
+                curMs - _lastRelaunchReqMs > 18000 &&
+                _trayIcon != null)
+            {
+                _lastNotifiedNoCdpHwnd = agyHwnd;
+                string title = PickLang(
+                    "哈基米主题未挂载（检测到 Antigravity 更新/普通启动）",
+                    "哈基米主題未掛載（偵測到 Antigravity 更新/一般啟動）",
+                    "Hakimi Theme Not Mounted (Antigravity Updated / Normal Launch)",
+                    "ハキミテーマ未接続（Antigravity 更新/通常起動を検知）",
+                    "하키미 테마 미연결 (Antigravity 업데이트/일반 실행 감지)"
+                );
+                string text = PickLang(
+                    "点击此通知立即以主题模式重启 Antigravity，恢复 4K 壁纸与侧边栏按钮 ✨（也可随时右键右下角托盘星标启用）",
+                    "點擊此通知立即以主題模式重啟 Antigravity，恢復 4K 桌布與側邊欄按鈕 ✨（也可隨時右鍵右下角系統匣星標啟用）",
+                    "Click this notification to relaunch Antigravity in Theme Mode & restore 4K wallpaper + sidebar buttons ✨",
+                    "この通知をクリックするとテーマモードで Antigravity を再起動し、4K壁紙とサイドバーボタンを復元します ✨",
+                    "이 알림을 클릭하면 테마 모드로 Antigravity를 재시작하여 4K 배경과 사이드바 버튼을 복원합니다 ✨"
+                );
+                _trayIcon.ShowBalloonTip(10000, title, text, ToolTipIcon.Info);
+                Log("Shown no-CDP recovery balloon tip for Antigravity hwnd=" + agyHwnd);
+            }
         }
 
         private void SyncBindingTick()
         {
             try
             {
-                CheckCompanionLiveness();
+                if (_companionShutdown)
+                {
+                    Environment.ExitCode = 9;
+                    ExitThread();
+                    return;
+                }
                 SyncPrefsFileVisibility();
-                CheckAntigravityCdpAndNotify();
-                if (_nativeDragging) return;
+                CheckCompanionLiveness();
+                CheckWebViewMemoryWatchdog();
+                if (_nativeDragging || _hostPowerSuspended) return;
 
                 if (!_boundToAgy)
                 {
@@ -3003,8 +3926,15 @@ namespace HakimiFloatingPetWin
                         }
                         else
                         {
-                            // Keep pet topmost above other Windows apps without stealing focus
-                            Native.SetWindowPos(_petWin.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                            // Keep pet topmost above other Windows apps only when foreground changes or every 4s (avoids 3Hz DWM z-order thrash)
+                            IntPtr curFg = Native.GetForegroundWindow();
+                            long nowTop = NowMs();
+                            if (curFg != _lastTopmostFgHwnd || nowTop - _lastTopmostAssertAt >= 4000)
+                            {
+                                _lastTopmostFgHwnd = curFg;
+                                _lastTopmostAssertAt = nowTop;
+                                Native.SetWindowPos(_petWin.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                            }
                         }
                     }
                     else if (_isShowingOnScreen)
@@ -3064,7 +3994,7 @@ namespace HakimiFloatingPetWin
                                 nx = GetSideDockTargetX(_sideDockEdge, _sideDockPeeking, sMinX, sMaxX, cur.Width);
                                 ny = Math.Max(sMinY, Math.Min(sMaxY, cur.Top + dBottom));
                             }
-                            MovePetWindowOrigin(nx, ny);
+                            if (nx != cur.Left || ny != cur.Top) MovePetWindowOrigin(nx, ny);
                             _savedFullX = nx;
                             _savedFullY = ny;
                             if (_hasSavedOrbPos) { _savedOrbX += dRight; _savedOrbY += dBottom; }
@@ -3163,6 +4093,7 @@ namespace HakimiFloatingPetWin
                     bool hasGrabX = TryGetDouble(body, "grabX", out rawGrabX);
                     bool hasGrabY = TryGetDouble(body, "grabY", out rawGrabY);
                     bool hasGrabTop = TryGetDouble(body, "grabTop", out rawGrabTop);
+                    UpdateFastTimerPace(true);
                     _dragArmed = true;
                     _dragArmSawNativeBtnDown = IsLeftButtonDown();
                     _dragArmAtMs = NowMs();
@@ -3253,6 +4184,7 @@ namespace HakimiFloatingPetWin
                 else if (type == "setWand")
                 {
                     _wandActive = GetBool(body, "active", false);
+                    if (_wandActive) UpdateFastTimerPace(true);
                     _lastWandTickMs = 0;
                     if (!_wandActive)
                     {
@@ -3267,9 +4199,10 @@ namespace HakimiFloatingPetWin
                     bool stActive = GetBool(body, "active", false);
                     double stVx = GetDouble(body, "vx", 0);
                     double stVy = GetDouble(body, "vy", 0);
-                    if (stActive && !_isOrbMode && !_nativeDragging && string.IsNullOrEmpty(_sideDockEdge) && (Math.Abs(stVx) > 0.1 || Math.Abs(stVy) > 0.1))
+                    if (stActive && !_isPanelOpen && !_isOrbMode && !_nativeDragging && string.IsNullOrEmpty(_sideDockEdge) && (Math.Abs(stVx) > 0.1 || Math.Abs(stVy) > 0.1))
                     {
                         _nativeStrolling = true;
+                    UpdateFastTimerPace(true);
                         _nativeStrollVx = stVx;
                         _nativeStrollVy = stVy;
                         _lastStrollTickMs = NowMs();
@@ -3303,7 +4236,7 @@ namespace HakimiFloatingPetWin
                 }
                 else if (type == "strollStep")
                 {
-                    if (_isOrbMode || _nativeDragging) return;
+                    if (_isPanelOpen || _isOrbMode || _nativeDragging) return;
                     double sdx = GetDouble(body, "dx", 0) * scale;
                     double sdy = GetDouble(body, "dy", 0) * scale;
                     RECT sf;
@@ -3410,16 +4343,27 @@ namespace HakimiFloatingPetWin
                         Native.SetForegroundWindow(agyHwnd);
                     }
                 }
+                else if (type == "cdpStatus")
+                {
+                    ApplyCdpConnectionState(GetBool(body, "connected", false));
+                }
                 else if (type == "hide")
                 {
+                    string dm = GetString(body, "dockMode");
+                    if (dm == "composer" || dm == "desktop") _petDockMode = dm;
+                    if (body.ContainsKey("overallVisible")) _petEnabledOverall = GetBool(body, "overallVisible", _petEnabledOverall);
                     ApplyVisibility(false, GetBool(body, "orb", false), false);
                 }
                 else if (type == "show")
                 {
+                    string dm = GetString(body, "dockMode");
+                    if (dm == "composer" || dm == "desktop") _petDockMode = dm;
+                    if (body.ContainsKey("overallVisible")) _petEnabledOverall = GetBool(body, "overallVisible", true);
                     ApplyVisibility(true, false, GetBool(body, "entrance", false));
                 }
                 else if (type == "close")
                 {
+                    _petEnabledOverall = false;
                     ApplyVisibility(false, GetBool(body, "orb", false), false);
                     PostCompanion("/api/pet-visibility", "{\"visible\":false}");
                 }
@@ -3437,6 +4381,10 @@ namespace HakimiFloatingPetWin
         protected override void ExitThreadCore()
         {
             _internalDisposing = true;
+            Log("Exiting host (code=" + Environment.ExitCode + ", companion PID=" + _companionPid +
+                ", userQuit=" + _userQuitRequested + ", companionShutdown=" + _companionShutdown + ").");
+            try { SystemEvents.SessionSwitch -= OnSystemSessionSwitch; } catch { }
+            try { SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged; } catch { }
             try { _fastTimer.Stop(); } catch { }
             try { _bindTimer.Stop(); } catch { }
             try
@@ -3485,6 +4433,7 @@ namespace HakimiFloatingPetWin
             }
             string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             int companionPid = 0;
+            bool waitMutex = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -3503,13 +4452,28 @@ namespace HakimiFloatingPetWin
                     int pid;
                     if (int.TryParse(args[++i], out pid) && pid > 0) companionPid = pid;
                 }
+                else if (args[i] == "--restart-wait")
+                {
+                    waitMutex = true;
+                }
             }
 
-            bool createdNew;
-            using (var mutex = new Mutex(true, @"Local\AntigravityHakimiFloatingPetWin_" + port, out createdNew))
+            bool createdNew = false;
+            Mutex mutex = null;
+            int maxAttempts = waitMutex ? 60 : 1;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
-                if (!createdNew) return 10; // Already running
+                mutex = new Mutex(true, @"Local\AntigravityHakimiFloatingPetWin_" + port, out createdNew);
+                if (createdNew) break;
+                try { mutex.Close(); } catch { }
+                mutex = null;
+                if (attempt + 1 < maxAttempts) Thread.Sleep(100);
+            }
+            if (!createdNew || mutex == null) return 10; // Already running
+            if (waitMutex) Thread.Sleep(200);
 
+            using (mutex)
+            {
                 Native.timeBeginPeriod(1);
                 try
                 {

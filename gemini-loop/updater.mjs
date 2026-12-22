@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import net from "node:net";
+import tls from "node:tls";
 import http from "node:http";
 import https from "node:https";
 import crypto from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -18,36 +21,74 @@ export const DEFAULT_COMPANION_RAW_URL = `https://raw.githubusercontent.com/${DE
 
 const ALLOWED_ZIP_HOST_RE = /^(?:github\.com|codeload\.github\.com|raw\.githubusercontent\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com|github-releases\.githubusercontent\.com|127\.0\.0\.1|localhost)$/i;
 
+function parseSemverParts(rawVer) {
+  const cleaned = String(rawVer || "0")
+    .trim()
+    .replace(/^[vV]/, "")
+    .split("+")[0];
+  const dashIdx = cleaned.indexOf("-");
+  const coreStr = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
+  const preStr = dashIdx === -1 ? "" : cleaned.slice(dashIdx + 1).trim();
+  const core = coreStr.split(".").map((s) => {
+    const m = s.match(/\d+/);
+    return m ? parseInt(m[0], 10) : 0;
+  });
+  const pre = preStr ? preStr.split(/[.-]+/).filter(Boolean) : [];
+  return { core, pre };
+}
+
 export function compareVersions(a, b) {
-  const pa = String(a || "0")
-    .trim()
-    .replace(/^[vV]/, "")
-    .split(".")
-    .map((s) => {
-      const m = s.match(/\d+/);
-      return m ? parseInt(m[0], 10) : 0;
-    });
-  const pb = String(b || "0")
-    .trim()
-    .replace(/^[vV]/, "")
-    .split(".")
-    .map((s) => {
-      const m = s.match(/\d+/);
-      return m ? parseInt(m[0], 10) : 0;
-    });
-  const len = Math.max(pa.length, pb.length);
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  const len = Math.max(pa.core.length, pb.core.length);
   for (let i = 0; i < len; i++) {
-    const x = pa[i] || 0;
-    const y = pb[i] || 0;
+    const x = pa.core[i] || 0;
+    const y = pb.core[i] || 0;
     if (x > y) return 1;
     if (x < y) return -1;
   }
+  // Same numeric core: official stable release (no pre-release suffix) > pre-release (e.g. 11.30 > 11.30-dev.2)
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i++) {
+    const ta = pa.pre[i];
+    const tb = pb.pre[i];
+    if (ta === undefined) return -1;
+    if (tb === undefined) return 1;
+    const na = /^\d+$/.test(ta) ? parseInt(ta, 10) : null;
+    const nb = /^\d+$/.test(tb) ? parseInt(tb, 10) : null;
+    if (na !== null && nb !== null) {
+      if (na > nb) return 1;
+      if (na < nb) return -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else {
+      const lc = ta.toLowerCase().localeCompare(tb.toLowerCase());
+      if (lc !== 0) return lc > 0 ? 1 : -1;
+    }
+  }
   return 0;
+}
+
+export function archiveUrlMatchesVersion(urlStr, targetVersion) {
+  const cleanUrl = typeof urlStr === "string" ? urlStr.trim() : "";
+  if (!cleanUrl || !isAllowedArchiveUrl(cleanUrl)) return false;
+  const m = new URL(cleanUrl).pathname.match(/\/releases\/download\/([^/?#]+)\//i);
+  if (!m || !m[1]) return true;
+  const urlTagVer = safeDecodeUriComponent(m[1]).trim().replace(/^[vV]/, "");
+  const wantVer = String(targetVersion || "").trim().replace(/^[vV]/, "");
+  if (!wantVer) return true;
+  return urlTagVer.toLowerCase() === wantVer.toLowerCase();
 }
 
 export function isAllowedArchiveUrl(urlStr) {
   try {
     const u = new URL(urlStr);
+    if (u.username || u.password) return false;
     if (u.protocol === "https:") {
       if (u.hostname === "github.com" || u.hostname === "raw.githubusercontent.com" || u.hostname === "codeload.github.com") {
         return u.pathname.startsWith(`/${DEFAULT_REPO}/`);
@@ -63,7 +104,7 @@ export function isAllowedArchiveUrl(urlStr) {
   }
 }
 
-export function readLocalVersionMeta(versionJsonPath, fallbackVersion = "11.06") {
+export function readLocalVersionMeta(versionJsonPath, fallbackVersion = "11.32") {
   let meta = {
     version: fallbackVersion,
     repo: DEFAULT_REPO,
@@ -76,7 +117,7 @@ export function readLocalVersionMeta(versionJsonPath, fallbackVersion = "11.06")
   };
   try {
     if (versionJsonPath && fs.existsSync(versionJsonPath)) {
-      const parsed = JSON.parse(fs.readFileSync(versionJsonPath, "utf8"));
+      const parsed = JSON.parse(fs.readFileSync(versionJsonPath, "utf8").replace(/^\uFEFF/, ""));
       if (parsed && typeof parsed === "object") {
         meta = { ...meta, ...parsed };
       }
@@ -85,50 +126,781 @@ export function readLocalVersionMeta(versionJsonPath, fallbackVersion = "11.06")
   return meta;
 }
 
-function requestWithRedirects(urlStr, opts = {}, redirectsLeft = 8) {
-  return new Promise((resolve, reject) => {
-    let parsed;
-    try {
-      parsed = new URL(urlStr);
-    } catch (err) {
-      reject(err);
-      return;
+// --- Cross-Platform Proxy Resolution & HTTP/HTTPS/SOCKS5 Tunneling (Windows & macOS) ---
+const PROXY_CACHE_TTL_MS = 15000;
+let proxyCacheEpoch = 0;
+let cachedSystemProxy = { checkedAt: 0, spec: "", bypass: "" };
+let inFlightSystemProxyPromise = null;
+const proxyReachabilityCache = new Map();
+
+export function invalidateProxyCache() {
+  proxyCacheEpoch += 1;
+  cachedSystemProxy = { checkedAt: 0, spec: "", bypass: "" };
+  inFlightSystemProxyPromise = null;
+  proxyReachabilityCache.clear();
+}
+
+function stripBrackets(hostname) {
+  return String(hostname || "").trim().replace(/^\[|\]$/g, "");
+}
+
+function safeDecodeUriComponent(val) {
+  const s = String(val || "");
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+      try { return decodeURIComponent(seq); } catch { return seq; }
+    });
+  }
+}
+
+export function isLoopbackHost(hostname) {
+  const h = stripBrackets(hostname).toLowerCase().replace(/\.$/, "");
+  return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
+function formatHostPort(host, port) {
+  const clean = stripBrackets(host);
+  return clean.includes(":") ? `[${clean}]:${port}` : `${clean}:${port}`;
+}
+
+function normalizeBypassRule(rawRule) {
+  let r = String(rawRule || "").trim().toLowerCase();
+  if (!r) return "";
+  if (r === "<local>") return "<local>";
+  if (r === "*") return "*";
+  const v6Bracketed = r.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (v6Bracketed) return v6Bracketed[1];
+  const firstColon = r.indexOf(":");
+  if (firstColon !== -1 && r.indexOf(":", firstColon + 1) === -1) {
+    r = r.slice(0, firstColon);
+  }
+  return r.replace(/\.$/, "");
+}
+
+export function shouldBypassProxy(hostname, noProxyEnv = process.env.NO_PROXY || process.env.no_proxy || "") {
+  const h = stripBrackets(hostname).toLowerCase().replace(/\.$/, "");
+  if (!h || isLoopbackHost(h)) return true;
+  const raw = String(noProxyEnv || "").trim();
+  if (!raw) return false;
+  for (const part of raw.split(/[,;]/)) {
+    const rule = normalizeBypassRule(part);
+    if (!rule) continue;
+    if (rule === "*") return true;
+    if (rule === "<local>") {
+      if (!h.includes(".") && !h.includes(":")) return true;
+      continue;
     }
-    const lib = parsed.protocol === "http:" ? http : https;
-    const timeoutMs = Number(opts.timeoutMs) || 15000;
-    const req = lib.get(
-      parsed,
-      {
-        headers: {
-          "User-Agent": opts.userAgent || "antigravity-hakimi-theme-updater",
-          Accept: opts.accept || "*/*",
-          "Cache-Control": "no-cache",
-        },
-      },
-      (res) => {
-        const code = res.statusCode || 0;
-        if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
-          res.resume();
-          if (redirectsLeft <= 0) {
-            reject(new Error("Too many redirects while contacting update server"));
-            return;
-          }
-          const nextUrl = new URL(res.headers.location, urlStr).toString();
-          if (typeof opts.validateRedirect === "function" && !opts.validateRedirect(nextUrl)) {
-            reject(new Error(`Blocked redirect to untrusted URL: ${nextUrl}`));
-            return;
-          }
-          requestWithRedirects(nextUrl, opts, redirectsLeft - 1).then(resolve, reject);
+    if (rule.includes("*") && rule !== "*") {
+      const reStr = "^" + rule.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$";
+      if (new RegExp(reStr, "i").test(h)) return true;
+      continue;
+    }
+    const clean = rule.startsWith(".") ? rule.slice(1) : rule;
+    if (!clean) continue;
+    if (h === clean || h.endsWith(`.${clean}`)) return true;
+  }
+  return false;
+}
+
+function parseSingleProxyEndpoint(rawEp, defaultScheme = "http") {
+  const clean = String(rawEp || "").trim();
+  if (!clean || /^direct$/i.test(clean)) return null;
+  let normalized = clean;
+  if (/^socks5h?:\/\//i.test(clean)) {
+    normalized = clean.replace(/^socks5h?:\/\//i, "socks5://");
+  } else if (/^socks:\/\//i.test(clean)) {
+    normalized = clean.replace(/^socks:\/\//i, "socks5://");
+  } else if (/^https?:\/\//i.test(clean)) {
+    normalized = clean;
+  } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
+    return null;
+  } else {
+    normalized = `${defaultScheme}://${clean}`;
+  }
+  try {
+    const u = new URL(normalized);
+    const proto = u.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "https:" && proto !== "socks5:") return null;
+    const defaultPort = proto === "https:" ? 443 : proto === "socks5:" ? 1080 : 80;
+    const port = Number(u.port) || defaultPort;
+    const hostname = stripBrackets(u.hostname);
+    if (!hostname || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    const username = safeDecodeUriComponent(u.username || "");
+    const password = safeDecodeUriComponent(u.password || "");
+    const auth =
+      u.username || u.password
+        ? `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`
+        : "";
+    const safeHost = hostname.includes(":") ? `[${hostname}]` : hostname;
+    return {
+      protocol: proto,
+      type: proto === "socks5:" ? "socks5" : "http",
+      hostname,
+      port,
+      username,
+      password,
+      auth,
+      safeHref: `${proto}//${safeHost}:${port}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseProxyCandidates(rawSpec, targetProtocol = "https:") {
+  const s = String(rawSpec || "").trim().replace(/^["']|["']$/g, "");
+  if (!s || /^direct$/i.test(s)) return [];
+  const out = [];
+  const pushUnique = (p) => {
+    if (!p) return;
+    if (!out.some((x) => x.protocol === p.protocol && x.hostname === p.hostname && x.port === p.port)) {
+      out.push(p);
+    }
+  };
+  if (s.includes("=") && (s.includes(";") || /^(?:http|https|socks5?)\s*=/i.test(s))) {
+    const byProto = {};
+    for (const part of s.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      const k = part.slice(0, eq).trim().toLowerCase();
+      const v = part.slice(eq + 1).trim();
+      if (v) byProto[k] = v;
+    }
+    if (targetProtocol === "https:") {
+      pushUnique(parseSingleProxyEndpoint(byProto.https, "http"));
+      pushUnique(parseSingleProxyEndpoint(byProto.http, "http"));
+    } else {
+      pushUnique(parseSingleProxyEndpoint(byProto.http, "http"));
+      pushUnique(parseSingleProxyEndpoint(byProto.https, "http"));
+    }
+    pushUnique(parseSingleProxyEndpoint(byProto.socks5 || byProto.socks, "socks5"));
+    return out;
+  }
+  pushUnique(parseSingleProxyEndpoint(s, "http"));
+  return out;
+}
+
+export function parseWindowsRegProxyOutput(stdout) {
+  const txt = String(stdout || "");
+  const enMatch = txt.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+  const srvMatch = txt.match(/ProxyServer\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+  const ovMatch = txt.match(/ProxyOverride\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+  if (enMatch && parseInt(enMatch[1], 16) === 1 && srvMatch && srvMatch[1]) {
+    return {
+      spec: srvMatch[1].trim(),
+      bypass: ovMatch && ovMatch[1] ? ovMatch[1].trim() : "",
+    };
+  }
+  return { spec: "", bypass: "" };
+}
+
+export function parseMacScutilProxyOutput(stdout) {
+  const txt = String(stdout || "");
+  const getVal = (k) => {
+    const m = txt.match(new RegExp(`^\\s*${k}\\s*:\\s*(.+)$`, "m"));
+    return m ? m[1].trim() : "";
+  };
+  const parts = [];
+  if (getVal("HTTPSEnable") === "1" && getVal("HTTPSProxy") && getVal("HTTPSPort")) {
+    parts.push(`https=${formatHostPort(getVal("HTTPSProxy"), getVal("HTTPSPort"))}`);
+  }
+  if (getVal("HTTPEnable") === "1" && getVal("HTTPProxy") && getVal("HTTPPort")) {
+    parts.push(`http=${formatHostPort(getVal("HTTPProxy"), getVal("HTTPPort"))}`);
+  }
+  if (getVal("SOCKSEnable") === "1" && getVal("SOCKSProxy") && getVal("SOCKSPort")) {
+    parts.push(`socks5=${formatHostPort(getVal("SOCKSProxy"), getVal("SOCKSPort"))}`);
+  }
+  let bypass = "";
+  const excBlock = txt.match(/ExceptionsList\s*:\s*<array>\s*\{([\s\S]*?)\}/);
+  if (excBlock) {
+    const items = [];
+    for (const line of excBlock[1].split(/\r?\n/)) {
+      const m = line.match(/^\s*\d+\s*:\s*(.+)$/);
+      if (m && m[1]) items.push(m[1].trim());
+    }
+    bypass = items.join(",");
+  }
+  return { spec: parts.join(";"), bypass };
+}
+
+function probeTcpReachable(host, port, timeoutMs = 280) {
+  const key = `${host}:${port}`;
+  const now = Date.now();
+  const epoch = proxyCacheEpoch;
+  const prev = proxyReachabilityCache.get(key);
+  if (prev && now - prev.checkedAt < PROXY_CACHE_TTL_MS) {
+    return Promise.resolve(prev.ok);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const sock = new net.Socket();
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch {}
+      if (epoch === proxyCacheEpoch) {
+        proxyReachabilityCache.set(key, { ok, checkedAt: Date.now() });
+      }
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("timeout", () => finish(false));
+    sock.on("error", () => finish(false));
+    try {
+      sock.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function detectOsSystemProxyInfo() {
+  const now = Date.now();
+  if (now - cachedSystemProxy.checkedAt < PROXY_CACHE_TTL_MS) {
+    return cachedSystemProxy;
+  }
+  if (inFlightSystemProxyPromise) {
+    return inFlightSystemProxyPromise;
+  }
+  const epoch = proxyCacheEpoch;
+  const promise = (async () => {
+    let info = { spec: "", bypass: "" };
+    if (process.platform === "win32") {
+      try {
+        const regBin = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+        const { stdout } = await execFileAsync(
+          fs.existsSync(regBin) ? regBin : "reg.exe",
+          ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"],
+          { windowsHide: true, timeout: 2500 }
+        );
+        info = parseWindowsRegProxyOutput(stdout);
+      } catch {}
+    } else if (process.platform === "darwin") {
+      try {
+        const { stdout } = await execFileAsync("/usr/sbin/scutil", ["--proxy"], { timeout: 2000 });
+        info = parseMacScutilProxyOutput(stdout);
+      } catch {}
+    }
+    const result = { checkedAt: Date.now(), spec: info.spec || "", bypass: info.bypass || "" };
+    if (epoch === proxyCacheEpoch) {
+      cachedSystemProxy = result;
+    }
+    return result;
+  })();
+  inFlightSystemProxyPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (inFlightSystemProxyPromise === promise) {
+      inFlightSystemProxyPromise = null;
+    }
+  }
+}
+
+export async function resolveProxyForUrl(targetUrl, opts = {}) {
+  let parsed;
+  try {
+    parsed = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl || ""));
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const envObj = opts.env || process.env;
+  const envNoProxy = envObj.NO_PROXY || envObj.no_proxy || "";
+  if (shouldBypassProxy(parsed.hostname, envNoProxy)) return null;
+
+  const envKeys =
+    parsed.protocol === "https:"
+      ? ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "AGY_PROXY_URL"]
+      : ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "AGY_PROXY_URL"];
+
+  const rawEntries = [];
+  for (const k of envKeys) {
+    const v = String(envObj[k] || "").trim();
+    if (v && !rawEntries.some((c) => c.spec === v)) rawEntries.push({ spec: v, bypass: "" });
+  }
+  if (!opts.skipOsProxy) {
+    const sysInfo = await detectOsSystemProxyInfo();
+    if (sysInfo.spec && !rawEntries.some((c) => c.spec === sysInfo.spec)) {
+      rawEntries.push({ spec: sysInfo.spec, bypass: sysInfo.bypass || "" });
+    }
+  }
+
+  for (const entry of rawEntries) {
+    if (entry.bypass && shouldBypassProxy(parsed.hostname, entry.bypass)) continue;
+    const candidates = parseProxyCandidates(entry.spec, parsed.protocol);
+    for (const p of candidates) {
+      const probeMs = isLoopbackHost(p.hostname) ? 280 : 1200;
+      if (opts.skipReachabilityCheck || (await probeTcpReachable(p.hostname, p.port, probeMs))) {
+        return p;
+      }
+    }
+  }
+  return null;
+}
+
+function ipv6ToBuffer16(ip) {
+  let clean = stripBrackets(ip).split("%")[0];
+  if (clean.includes(".")) {
+    const lastColon = clean.lastIndexOf(":");
+    const v4Parts = clean.slice(lastColon + 1).split(".").map((n) => Number(n) & 0xff);
+    if (v4Parts.length !== 4) return null;
+    const hi = ((v4Parts[0] << 8) | v4Parts[1]).toString(16);
+    const lo = ((v4Parts[2] << 8) | v4Parts[3]).toString(16);
+    clean = `${clean.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+  const out = Buffer.alloc(16);
+  for (let i = 0; i < 8; i++) {
+    const v = parseInt(groups[i], 16);
+    if (!Number.isFinite(v) || v < 0 || v > 0xffff) return null;
+    out.writeUInt16BE(v, i * 2);
+  }
+  return out;
+}
+
+function buildProxyTlsOptions(proxy) {
+  if (proxy.protocol !== "https:") return {};
+  const cleanProxyHost = stripBrackets(proxy.hostname);
+  return {
+    servername: net.isIP(cleanProxyHost) ? "" : cleanProxyHost,
+    checkServerIdentity: (_host, cert) => tls.checkServerIdentity(cleanProxyHost, cert),
+  };
+}
+
+function isOriginTlsError(err) {
+  const code = String(err?.code || "");
+  return (
+    code === "ERR_TLS_CERT_ALTNAME_INVALID" ||
+    code === "CERT_HAS_EXPIRED" ||
+    code === "CERT_NOT_YET_VALID" ||
+    code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
+    code === "SELF_SIGNED_CERT_IN_CHAIN" ||
+    code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+    code === "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"
+  );
+}
+
+function openHttpConnectTunnel(proxy, targetHost, targetPort, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err, sock) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(sock);
+    };
+    const proxyLib = proxy.protocol === "https:" ? https : http;
+    const authority = formatHostPort(targetHost, targetPort);
+    const headers = { Host: authority };
+    if (proxy.auth) headers["Proxy-Authorization"] = proxy.auth;
+
+    const req = proxyLib.request({
+      host: proxy.hostname,
+      port: proxy.port,
+      method: "CONNECT",
+      path: authority,
+      headers,
+      agent: false,
+      ...buildProxyTlsOptions(proxy),
+    });
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Proxy CONNECT timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    req.once("connect", (proxyRes, socket, head) => {
+      const code = proxyRes.statusCode || 0;
+      if (code < 200 || code >= 300) {
+        try { socket.on("error", () => {}); socket.destroy(); } catch {}
+        done(new Error(`Proxy CONNECT failed with HTTP ${code}`));
+        return;
+      }
+      const handoffErr = () => {};
+      socket.on("error", handoffErr);
+      socket._hakimiHandoffErr = handoffErr;
+      try { socket.setTimeout(0); } catch {}
+      if (head && head.length > 0) {
+        try { socket.unshift(head); } catch {}
+      }
+      done(null, socket);
+    });
+    req.on("error", (err) => done(err));
+    req.once("close", () => {
+      if (!settled) done(new Error("Proxy CONNECT closed before tunnel established"));
+    });
+    req.end();
+  });
+}
+
+function openSocks5Tunnel(proxy, targetHost, targetPort, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const sock = net.connect(proxy.port, proxy.hostname);
+    let stage = "greeting";
+    let buf = Buffer.alloc(0);
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.removeListener("data", onData); } catch {}
+      try { sock.destroy(); } catch {}
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      fail(new Error(`SOCKS5 tunnel timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    const sendConnectRequest = () => {
+      const cleanHost = stripBrackets(targetHost);
+      let atyp = 0x03;
+      let addrBuf;
+      if (net.isIPv4(cleanHost)) {
+        atyp = 0x01;
+        addrBuf = Buffer.from(cleanHost.split(".").map((n) => Number(n) & 0xff));
+      } else if (net.isIPv6(cleanHost)) {
+        atyp = 0x04;
+        addrBuf = ipv6ToBuffer16(cleanHost);
+        if (!addrBuf) {
+          fail(new Error(`Invalid IPv6 target for SOCKS5: ${cleanHost}`));
           return;
         }
-        resolve(res);
+      } else {
+        const hostBytes = Buffer.from(cleanHost, "utf8");
+        if (hostBytes.length === 0 || hostBytes.length > 255) {
+          fail(new Error(`Invalid domain length for SOCKS5: ${cleanHost}`));
+          return;
+        }
+        atyp = 0x03;
+        addrBuf = Buffer.concat([Buffer.from([hostBytes.length]), hostBytes]);
       }
-    );
+      const portBuf = Buffer.alloc(2);
+      portBuf.writeUInt16BE(targetPort & 0xffff, 0);
+      stage = "connect";
+      sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, atyp]), addrBuf, portBuf]));
+    };
+
+    const onData = (chunk) => {
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      while (!settled) {
+        if (stage === "greeting") {
+          if (buf.length < 2) return;
+          const ver = buf[0];
+          const method = buf[1];
+          buf = buf.subarray(2);
+          if (ver !== 0x05) {
+            fail(new Error(`Invalid SOCKS5 greeting version: ${ver}`));
+            return;
+          }
+          if (method === 0x00) {
+            sendConnectRequest();
+            continue;
+          }
+          if (method === 0x02 && Boolean(proxy.username || proxy.password)) {
+            const uBuf = Buffer.from(proxy.username || "", "utf8");
+            const pBuf = Buffer.from(proxy.password || "", "utf8");
+            if (uBuf.length > 255 || pBuf.length > 255) {
+              fail(new Error("SOCKS5 credentials exceed 255 bytes"));
+              return;
+            }
+            stage = "auth";
+            sock.write(Buffer.concat([Buffer.from([0x01, uBuf.length]), uBuf, Buffer.from([pBuf.length]), pBuf]));
+            continue;
+          }
+          fail(new Error(`SOCKS5 proxy rejected authentication (method=0x${method.toString(16)})`));
+          return;
+        }
+        if (stage === "auth") {
+          if (buf.length < 2) return;
+          const authVer = buf[0];
+          const status = buf[1];
+          buf = buf.subarray(2);
+          if (authVer !== 0x01 || status !== 0x00) {
+            fail(new Error(`SOCKS5 authentication failed (status=0x${status.toString(16)})`));
+            return;
+          }
+          sendConnectRequest();
+          continue;
+        }
+        if (stage === "connect") {
+          if (buf.length < 4) return;
+          const ver = buf[0];
+          const rep = buf[1];
+          const atyp = buf[3];
+          if (ver !== 0x05) {
+            fail(new Error(`Invalid SOCKS5 reply version: ${ver}`));
+            return;
+          }
+          if (rep !== 0x00) {
+            fail(new Error(`SOCKS5 CONNECT failed (reply=0x${rep.toString(16)})`));
+            return;
+          }
+          let totalLen = 0;
+          if (atyp === 0x01) totalLen = 4 + 4 + 2;
+          else if (atyp === 0x04) totalLen = 4 + 16 + 2;
+          else if (atyp === 0x03) {
+            if (buf.length < 5) return;
+            totalLen = 4 + 1 + buf[4] + 2;
+          } else {
+            fail(new Error(`Invalid SOCKS5 reply ATYP: 0x${atyp.toString(16)}`));
+            return;
+          }
+          if (buf.length < totalLen) return;
+          const rem = buf.subarray(totalLen);
+          settled = true;
+          clearTimeout(timer);
+          sock.removeListener("data", onData);
+          const handoffErr = () => {};
+          sock.on("error", handoffErr);
+          sock.removeListener("error", fail);
+          sock._hakimiHandoffErr = handoffErr;
+          try { sock.setTimeout(0); } catch {}
+          if (rem.length > 0) {
+            try { sock.unshift(rem); } catch {}
+          }
+          resolve(sock);
+          return;
+        }
+      }
+    };
+
+    sock.once("connect", () => {
+      const hasAuth = Boolean(proxy.username || proxy.password);
+      sock.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]));
+    });
+    sock.on("data", onData);
+    sock.on("error", fail);
+    sock.once("close", () => {
+      if (!settled) fail(new Error("SOCKS5 connection closed before tunnel established"));
+    });
+  });
+}
+
+async function sendSingleGet(parsed, headers, timeoutMs, proxy, opts = {}) {
+  const cleanTargetHost = stripBrackets(parsed.hostname);
+  const manageBodyTimeout = Boolean(opts.stallTimeoutMs || opts.idleTimeoutMs || opts.manageBodyTimeout);
+
+  // Tunneled HTTPS via HTTP CONNECT or SOCKS5, or tunneled HTTP via SOCKS5
+  if (proxy && (parsed.protocol === "https:" || proxy.type === "socks5")) {
+    const targetPort = Number(parsed.port) || (parsed.protocol === "https:" ? 443 : 80);
+    const tunnelSocket =
+      proxy.type === "socks5"
+        ? await openSocks5Tunnel(proxy, cleanTargetHost, targetPort, Math.min(timeoutMs, 15000))
+        : await openHttpConnectTunnel(proxy, cleanTargetHost, targetPort, Math.min(timeoutMs, 15000));
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const isHttps = parsed.protocol === "https:";
+      let connSocket = tunnelSocket;
+      if (isHttps) {
+        const tlsOpts = { socket: tunnelSocket, host: cleanTargetHost };
+        if (!net.isIP(cleanTargetHost)) {
+          tlsOpts.servername = cleanTargetHost;
+        }
+        connSocket = tls.connect(tlsOpts);
+      }
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try { connSocket.destroy(); } catch {}
+        if (connSocket !== tunnelSocket) {
+          try { tunnelSocket.destroy(); } catch {}
+        }
+        reject(err);
+      };
+      connSocket.on("error", fail);
+      if (connSocket !== tunnelSocket) {
+        tunnelSocket.on("error", fail);
+      }
+      if (tunnelSocket._hakimiHandoffErr) {
+        tunnelSocket.removeListener("error", tunnelSocket._hakimiHandoffErr);
+        delete tunnelSocket._hakimiHandoffErr;
+      }
+
+      const lib = isHttps ? https : http;
+      const tunnelAgent = isHttps ? new https.Agent({ keepAlive: false }) : new http.Agent({ keepAlive: false });
+      tunnelAgent.createConnection = () => connSocket;
+
+      const req = lib.request(
+        {
+          hostname: cleanTargetHost,
+          port: targetPort,
+          path: `${parsed.pathname}${parsed.search}`,
+          method: "GET",
+          headers,
+          agent: tunnelAgent,
+        },
+        (res) => {
+          if (settled) {
+            res.on("error", () => {});
+            res.destroy();
+            return;
+          }
+          settled = true;
+          if (manageBodyTimeout) {
+            try { req.setTimeout(0); } catch {}
+          }
+          resolve(res);
+        }
+      );
+      req.setTimeout(timeoutMs, () => {
+        const err = new Error(`Request timeout (${timeoutMs}ms)`);
+        req.destroy(err);
+        fail(err);
+      });
+      req.on("error", fail);
+      req.end();
+    });
+  }
+
+  // Plain HTTP via HTTP/HTTPS forward proxy
+  if (proxy && parsed.protocol === "http:") {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const proxyLib = proxy.protocol === "https:" ? https : http;
+      const reqHeaders = { ...headers, Host: parsed.host };
+      if (proxy.auth) reqHeaders["Proxy-Authorization"] = proxy.auth;
+      const req = proxyLib.request(
+        {
+          host: proxy.hostname,
+          port: proxy.port,
+          method: "GET",
+          path: parsed.href,
+          headers: reqHeaders,
+          agent: false,
+          ...buildProxyTlsOptions(proxy),
+        },
+        (res) => {
+          if (settled) {
+            res.on("error", () => {});
+            res.destroy();
+            return;
+          }
+          settled = true;
+          if (manageBodyTimeout) {
+            try { req.setTimeout(0); } catch {}
+          }
+          resolve(res);
+        }
+      );
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`Request timeout (${timeoutMs}ms)`));
+      });
+      req.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+      req.end();
+    });
+  }
+
+  // Direct request
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const lib = parsed.protocol === "http:" ? http : https;
+    const reqOpts = { headers };
+    if (parsed.protocol === "https:" && net.isIP(cleanTargetHost)) {
+      reqOpts.servername = "";
+    }
+    const req = lib.get(parsed, reqOpts, (res) => {
+      if (settled) {
+        res.on("error", () => {});
+        res.destroy();
+        return;
+      }
+      settled = true;
+      if (manageBodyTimeout) {
+        try { req.setTimeout(0); } catch {}
+      }
+      resolve(res);
+    });
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`Request timeout (${timeoutMs}ms)`));
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
+}
+
+export async function requestWithRedirects(urlStr, opts = {}, redirectsLeft = 8) {
+  const parsed = new URL(urlStr);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported protocol: ${parsed.protocol}`);
+  }
+  const timeoutMs = Number(opts.timeoutMs) || 15000;
+  const extraHeaders = opts.headers && typeof opts.headers === "object" ? opts.headers : {};
+  const headers = {
+    "User-Agent": opts.userAgent || "antigravity-hakimi-theme-updater",
+    Accept: opts.accept || "*/*",
+    "Cache-Control": "no-cache",
+    ...extraHeaders,
+  };
+  const proxy = opts.noProxy ? null : await resolveProxyForUrl(parsed, opts.proxyOpts);
+  let res;
+  try {
+    res = await sendSingleGet(parsed, headers, timeoutMs, proxy, opts);
+  } catch (err) {
+    if (proxy && !isOriginTlsError(err)) {
+      invalidateProxyCache();
+      try {
+        res = await sendSingleGet(parsed, headers, timeoutMs, null, opts);
+      } catch (directErr) {
+        throw new Error(`Proxy (${err?.message || err}); direct (${directErr?.message || directErr})`);
+      }
+    } else {
+      throw err;
+    }
+  }
+  const code = res.statusCode || 0;
+  if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
+    if (opts.followRedirects === false) {
+      return res;
+    }
+    res.on("error", () => {});
+    res.destroy();
+    if (redirectsLeft <= 0) {
+      throw new Error("Too many redirects while contacting update server");
+    }
+    const nextUrl = new URL(res.headers.location, urlStr).toString();
+    const nextParsed = new URL(nextUrl);
+    if (
+      parsed.protocol === "https:" &&
+      nextParsed.protocol === "http:" &&
+      !opts.allowDowngrade &&
+      !isLoopbackHost(nextParsed.hostname)
+    ) {
+      throw new Error(`Blocked insecure HTTPS->HTTP redirect: ${nextUrl}`);
+    }
+    if (typeof opts.validateRedirect === "function" && !opts.validateRedirect(nextUrl)) {
+      throw new Error(`Blocked redirect to untrusted URL: ${nextUrl}`);
+    }
+    let nextOpts = opts;
+    if (nextParsed.origin !== parsed.origin && opts.headers) {
+      const stripped = { ...opts.headers };
+      for (const key of Object.keys(stripped)) {
+        if (/^(?:authorization|proxy-authorization|cookie)$/i.test(key)) delete stripped[key];
+      }
+      nextOpts = { ...opts, headers: stripped };
+    }
+    return requestWithRedirects(nextUrl, nextOpts, redirectsLeft - 1);
+  }
+  return res;
 }
 
 export async function httpFetchText(urlStr, opts = {}) {
@@ -179,6 +951,8 @@ export async function httpDownloadFile(urlStr, destPath, opts = {}) {
   const totalBytes = Number(res.headers["content-length"] || 0);
   const maxBytes = Number(opts.maxBytes) || 260 * 1024 * 1024;
   const minBytes = Number(opts.minBytes) || 0;
+  const expectedBlob = opts.expectedGitBlob;
+  const blobHash = expectedBlob && createGitBlobHash(expectedBlob.size);
   const idleTimeoutMs = Number(opts.stallTimeoutMs || opts.idleTimeoutMs) || 25000;
   const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
   return new Promise((resolve, reject) => {
@@ -198,9 +972,14 @@ export async function httpDownloadFile(urlStr, destPath, opts = {}) {
       settled = true;
       clearIdle();
       try { res.destroy(); } catch {}
-      try { out.destroy(); } catch {}
-      try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch {}
-      reject(err);
+      // The response may fail before the asynchronous file open has even completed.
+      const cleanup = () => {
+        try { fs.unlinkSync(destPath); } catch {}
+        reject(err);
+      };
+      if (out.closed) return cleanup();
+      out.once("close", cleanup);
+      out.destroy();
     };
     const armIdle = () => {
       clearIdle();
@@ -213,10 +992,11 @@ export async function httpDownloadFile(urlStr, destPath, opts = {}) {
     res.on("data", (chunk) => {
       received += chunk.length;
       armIdle();
-      if (received > maxBytes) {
+      if (received > maxBytes || (expectedBlob && received > expectedBlob.size)) {
         fail(new Error("Archive exceeds maximum size limit"));
         return;
       }
+      blobHash?.update(chunk);
       if (onProgress) {
         const now = Date.now();
         if (now - lastEmitAt >= 120) {
@@ -234,15 +1014,19 @@ export async function httpDownloadFile(urlStr, destPath, opts = {}) {
     });
     res.on("error", fail);
     out.on("error", fail);
-    out.on("finish", () => {
+    out.on("close", () => {
       if (settled) return;
       clearIdle();
-      if (!res.complete || (totalBytes > 0 && received < totalBytes)) {
+      if (!out.writableFinished || !res.complete || (totalBytes > 0 && received < totalBytes)) {
         fail(new Error(`Incomplete download (${received}/${totalBytes || "?"} bytes)`));
         return;
       }
       if (minBytes > 0 && received < minBytes) {
         fail(new Error(`Downloaded file too small (${received} bytes)`));
+        return;
+      }
+      if (expectedBlob && (received !== expectedBlob.size || blobHash.digest("hex") !== expectedBlob.sha)) {
+        fail(new Error(`Git blob mismatch: ${expectedBlob.relPosix}`));
         return;
       }
       settled = true;
@@ -259,22 +1043,40 @@ function estimateChunkedProgressPct(receivedBytes) {
   return Math.max(6, Math.min(66, Math.round(6 + est * 60)));
 }
 
-function computeGitBlobShaFromBuffer(buf) {
-  return crypto
-    .createHash("sha1")
-    .update(`blob ${buf.length}\0`)
-    .update(buf)
-    .digest("hex");
+function createGitBlobHash(size) {
+  return crypto.createHash("sha1").update(`blob ${size}\0`);
 }
 
-function localFileMatchesGitSha(filePath, targetSha) {
+function computeGitBlobShaFromBuffer(buf) {
+  return createGitBlobHash(buf.length).update(buf).digest("hex");
+}
+
+async function localFileMatchesGitSha(filePath, targetSha, expectedSize) {
   try {
-    const buf = fs.readFileSync(filePath);
+    // Large media are binary. Do not allocate an entire wallpaper video or
+    // block /health while comparing the installed tree with the Git manifest.
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return false;
+    if (stat.size >= 4 * 1024 * 1024) {
+      if (stat.size !== expectedSize) return false;
+      const hash = createGitBlobHash(stat.size);
+      for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+      return hash.digest("hex") === targetSha;
+    }
+    const buf = await fs.promises.readFile(filePath);
     if (computeGitBlobShaFromBuffer(buf) === targetSha) return true;
-    // On Windows with core.autocrlf=true, text files may differ only by CRLF vs LF
-    if (buf.length < 4 * 1024 * 1024 && buf.includes(0x0d) && !buf.includes(0x00)) {
-      const lfBuf = Buffer.from(buf.toString("utf8").replace(/\r\n/g, "\n"), "utf8");
-      if (computeGitBlobShaFromBuffer(lfBuf) === targetSha) return true;
+    // On Windows with core.autocrlf=true or UTF-8 BOM normalized .ps1/.bat files, compare CRLF/LF and optional BOM variants symmetrically
+    if (buf.length < 4 * 1024 * 1024 && !buf.includes(0x00)) {
+      const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+      const rawTxt = buf.toString("utf8");
+      const noBomTxt = hasBom ? rawTxt.slice(1) : rawTxt;
+      const lfTxt = noBomTxt.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      const crlfTxt = lfTxt.replace(/\n/g, "\r\n");
+      const candidates = new Set([lfTxt, crlfTxt, "\uFEFF" + lfTxt, "\uFEFF" + crlfTxt]);
+      if (hasBom && buf.includes(0x0d)) candidates.add(rawTxt.replace(/\r\n/g, "\n"));
+      for (const cand of candidates) {
+        if (computeGitBlobShaFromBuffer(Buffer.from(cand, "utf8")) === targetSha) return true;
+      }
     }
     return false;
   } catch {
@@ -289,12 +1091,162 @@ function encodePosixRelPath(relPosix) {
     .join("/");
 }
 
+function getOptionalGitHubAuthHeaders() {
+  const tok = String(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim();
+  return tok ? { Authorization: `Bearer ${tok}` } : {};
+}
+
+// Real-time Git Smart HTTP ref discovery (`Cache-Control: no-cache, max-age=0` & exempt from api.github.com 60/hr IP rate limit)
+export async function fetchLiveGitHubRefs({
+  repo = DEFAULT_REPO,
+  branch = DEFAULT_BRANCH,
+  timeoutMs = 8000,
+  proxyOpts,
+} = {}) {
+  const url = `https://github.com/${repo}.git/info/refs?service=git-upload-pack`;
+  const raw = await httpFetchText(url, {
+    userAgent: "git/2.43.0",
+    accept: "application/x-git-upload-pack-advertisement, */*",
+    timeoutMs,
+    maxBytes: 512 * 1024,
+    proxyOpts,
+  });
+  let branchSha = "";
+  let highestTagVer = "";
+  let highestTagRaw = "";
+  const wantRef = `refs/heads/${branch}`;
+  const re = /([0-9a-f]{40})\s+([^\s\0]+)/gi;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const sha = m[1].toLowerCase();
+    const ref = m[2];
+    if (ref === wantRef) {
+      branchSha = sha;
+    } else if (ref.startsWith("refs/tags/")) {
+      const cleanTag = ref.slice("refs/tags/".length).replace(/\^\{\}$/, "");
+      if (/^[vV]?\d+(?:\.\d+)+$/.test(cleanTag)) {
+        const ver = cleanTag.replace(/^[vV]/, "");
+        if (!highestTagVer || compareVersions(ver, highestTagVer) > 0) {
+          highestTagVer = ver;
+          highestTagRaw = cleanTag;
+        }
+      }
+    }
+  }
+  return {
+    // HEAD can point at a different channel. Let the branch-specific API handle a missing ref.
+    branchSha,
+    highestTagVer,
+    highestTagRaw,
+  };
+}
+
+// Real-time GitHub Web `releases/latest` 302 Location probe (0s CDN delay & exempt from api.github.com 60/hr IP rate limit)
+export async function fetchLatestReleaseRedirectTag({
+  repo = DEFAULT_REPO,
+  userAgent,
+  timeoutMs = 8000,
+  proxyOpts,
+} = {}) {
+  const url = `https://github.com/${repo}/releases/latest`;
+  const res = await requestWithRedirects(url, {
+    userAgent: userAgent || "antigravity-hakimi-theme-updater",
+    accept: "text/html,application/xhtml+xml,*/*",
+    timeoutMs,
+    followRedirects: false,
+    proxyOpts,
+  });
+  const loc = String(res.headers?.location || "");
+  res.on("error", () => {});
+  res.resume();
+  const m = loc.match(/\/releases\/tag\/([^/?#]+)/i);
+  if (!m || !m[1]) return null;
+  const tagRaw = safeDecodeUriComponent(m[1]).trim();
+  if (!/^[vV]?\d+(?:\.\d+)+$/.test(tagRaw)) return null;
+  return {
+    tagRaw,
+    tagVer: tagRaw.replace(/^[vV]/, ""),
+  };
+}
+
+export async function diffLocalFilesAgainstRemoteTree({
+  repo = DEFAULT_REPO,
+  branch = DEFAULT_BRANCH,
+  commitSha = "",
+  targetRoot,
+  preserveCustomWallpaper = false,
+  userAgent,
+} = {}) {
+  if (repo !== DEFAULT_REPO || !targetRoot || !fs.existsSync(targetRoot)) return null;
+  const ghHeaders = getOptionalGitHubAuthHeaders();
+  let resolvedSha = String(commitSha || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(resolvedSha)) {
+    try {
+      const liveRefs = await fetchLiveGitHubRefs({ repo, branch, timeoutMs: 8000 });
+      if (liveRefs?.branchSha && /^[0-9a-f]{40}$/i.test(liveRefs.branchSha)) {
+        resolvedSha = liveRefs.branchSha.toLowerCase();
+      }
+    } catch {}
+  }
+  if (!/^[0-9a-f]{40}$/.test(resolvedSha)) {
+    const refJson = JSON.parse(
+      await httpFetchText(`https://api.github.com/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`, {
+        accept: "application/vnd.github+json",
+        headers: ghHeaders,
+        userAgent,
+        timeoutMs: 10000,
+      })
+    );
+    resolvedSha = String(refJson?.object?.sha || "").trim().toLowerCase();
+  }
+  if (!/^[0-9a-f]{40}$/.test(resolvedSha)) return null;
+
+  const treeJson = JSON.parse(
+    await httpFetchText(`https://api.github.com/repos/${repo}/git/trees/${resolvedSha}?recursive=1`, {
+      accept: "application/vnd.github+json",
+      headers: ghHeaders,
+      userAgent,
+      timeoutMs: 12000,
+    })
+  );
+  if (!treeJson || treeJson.truncated || !Array.isArray(treeJson.tree)) return null;
+
+  const changed = [];
+  let totalFiles = 0;
+  for (const item of treeJson.tree) {
+    if (item?.type !== "blob") continue;
+    if (item.mode === "120000" || !/^[0-9a-f]{40}$/i.test(item.sha) || !Number.isSafeInteger(item.size) || item.size < 0) {
+      throw new Error("Invalid Git tree entry");
+    }
+    const relPosix = item.path;
+    const destPath = checkedUpdatePath(targetRoot, relPosix, preserveCustomWallpaper);
+    if (destPath === null) continue;
+    totalFiles += 1;
+    const sha = item.sha.toLowerCase();
+    if (!(await localFileMatchesGitSha(destPath, sha, item.size))) {
+      changed.push({ relPosix, sha, size: item.size });
+    }
+  }
+  const totalBytes = changed.reduce((acc, f) => acc + Math.max(1, f.size), 0);
+  return {
+    verified: true,
+    commitSha: resolvedSha,
+    changed,
+    changedCount: changed.length,
+    totalBytes,
+    totalFiles,
+  };
+}
+
 async function tryFastDeltaSync({
   repo = DEFAULT_REPO,
   branch = DEFAULT_BRANCH,
   targetRoot,
   workDir,
   preserveCustomWallpaper = false,
+  prefetchedTreeDiff = null,
+  maxFiles = 48,
+  maxTotalBytes = 0,
   onProgress,
   userAgent,
 }) {
@@ -305,42 +1257,29 @@ async function tryFastDeltaSync({
     fs.existsSync(path.join(targetRoot, "themes", "custom", "bg.mp4"));
   if (!hasBaseline) return null;
 
-  const refJson = JSON.parse(
-    await httpFetchText(`https://api.github.com/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`, {
-      accept: "application/vnd.github+json",
-      userAgent,
-      timeoutMs: 10000,
-    })
-  );
-  const commitSha = refJson?.object?.sha;
-  if (!commitSha || !/^[0-9a-f]{40}$/i.test(commitSha)) return null;
+  const diff =
+    prefetchedTreeDiff &&
+    prefetchedTreeDiff.verified &&
+    /^[0-9a-f]{40}$/i.test(String(prefetchedTreeDiff.commitSha || "")) &&
+    Array.isArray(prefetchedTreeDiff.changed)
+      ? prefetchedTreeDiff
+      : await diffLocalFilesAgainstRemoteTree({
+          repo,
+          branch,
+          targetRoot,
+          preserveCustomWallpaper,
+          userAgent,
+        });
+  if (!diff || !diff.verified) return null;
+  const { commitSha, changed, totalBytes } = diff;
 
-  const treeJson = JSON.parse(
-    await httpFetchText(`https://api.github.com/repos/${repo}/git/trees/${commitSha}?recursive=1`, {
-      accept: "application/vnd.github+json",
-      userAgent,
-      timeoutMs: 12000,
-    })
-  );
-  if (!treeJson || treeJson.truncated || !Array.isArray(treeJson.tree)) return null;
-
-  const changed = [];
-  for (const item of treeJson.tree) {
-    if (!item || item.type !== "blob" || typeof item.path !== "string" || !item.sha) continue;
-    const relPosix = item.path.replace(/^\/+/, "");
-    const destPath = path.join(targetRoot, relPosix.split("/").join(path.sep));
-    if (shouldPreserveRelPath(relPosix, destPath, preserveCustomWallpaper)) continue;
-    if (!fs.existsSync(destPath) || !localFileMatchesGitSha(destPath, item.sha)) {
-      changed.push({ relPosix, sha: item.sha, size: Number(item.size) || 0 });
-    }
-  }
-
-  // If too many files changed (e.g. major asset overhaul), let zip archive handle it
-  if (changed.length > 48) return null;
+  // If too many files or bytes changed (e.g. major asset overhaul), let compressed zip archive handle it
+  if (changed.length > maxFiles) return null;
+  if (maxTotalBytes > 0 && totalBytes > maxTotalBytes) return null;
 
   const deltaRoot = path.join(workDir, "delta");
+  try { fs.rmSync(deltaRoot, { recursive: true, force: true }); } catch {}
   fs.mkdirSync(deltaRoot, { recursive: true });
-  const totalBytes = changed.reduce((acc, f) => acc + Math.max(1, f.size), 0);
 
   if (changed.length === 0) {
     if (typeof onProgress === "function") {
@@ -370,7 +1309,7 @@ async function tryFastDeltaSync({
   emitDeltaProgress(true);
 
   let cursor = 0;
-  const concurrency = Math.min(3, changed.length);
+  const concurrency = Math.min(4, changed.length);
   const worker = async () => {
     while (cursor < changed.length) {
       const idx = cursor++;
@@ -380,6 +1319,7 @@ async function tryFastDeltaSync({
       inFlightBytes.set(idx, 0);
       await httpDownloadFile(rawUrl, stagePath, {
         userAgent,
+        expectedGitBlob: item,
         timeoutMs: 25000,
         idleTimeoutMs: 25000,
         validateRedirect: isAllowedArchiveUrl,
@@ -395,87 +1335,311 @@ async function tryFastDeltaSync({
     }
   };
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  // Stop scheduling on failure and drain active writes before ZIP fallback or cleanup.
+  let failure;
+  await Promise.all(Array.from({ length: concurrency }, () => worker().catch((err) => {
+    cursor = changed.length;
+    failure ??= err;
+  })));
+  if (failure) throw failure;
   return { srcRoot: deltaRoot, changedCount: changed.length, totalBytes, commitSha };
 }
 
 export async function checkRemoteVersion({
   currentVersion,
-  versionApiUrl = DEFAULT_VERSION_API_URL,
-  versionJsonUrl = DEFAULT_VERSION_JSON_URL,
-  companionRawUrl = DEFAULT_COMPANION_RAW_URL,
-  defaultZipUrl = DEFAULT_ZIP_URL,
+  currentCommitSha = "",
+  repo = DEFAULT_REPO,
+  branch = DEFAULT_BRANCH,
+  versionApiUrl = "",
+  versionJsonUrl = "",
+  companionRawUrl = "",
+  defaultZipUrl = "",
+  targetRoot = "",
+  preserveCustomWallpaper = false,
+  verifyHashes = false,
+  includeTreeDiff = false,
   userAgent,
 } = {}) {
+  const cleanBranch = String(branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+  const encBranch = encodeURIComponent(cleanBranch);
+  const effDefaultZipUrl = defaultZipUrl || `https://github.com/${repo}/archive/refs/heads/${encBranch}.zip`;
+  const apiUrl = `https://api.github.com/repos/${repo}/contents/gemini-loop/version.json?ref=${encBranch}`;
+  const rawBase = `https://raw.githubusercontent.com/${repo}/${encBranch}/gemini-loop`;
+  const effVersionApiUrl = versionApiUrl || apiUrl;
+  const effVersionJsonUrl = versionJsonUrl || `${rawBase}/version.json`;
+  const effCompanionRawUrl = companionRawUrl || `${rawBase}/loop-companion.mjs`;
+
   const bust = `t=${Date.now()}`;
   const sep = (u) => (u.includes("?") ? "&" : "?");
-  let remoteVersion = "";
-  let zipUrl = defaultZipUrl;
-  let releaseZipUrl = "";
-  let codeZipUrl = "";
-  let pack106ZipUrl = "";
-  let notes = {};
-  let updatedAt = "";
+  const ghHeaders = effVersionApiUrl === apiUrl ? getOptionalGitHubAuthHeaders() : {};
+  const isOfficialGitHubSource =
+    repo === DEFAULT_REPO &&
+    effVersionApiUrl === apiUrl &&
+    effVersionJsonUrl === `${rawBase}/version.json` &&
+    effCompanionRawUrl === `${rawBase}/loop-companion.mjs`;
 
-  const tryVersionJson = async (url, acceptHeader) => {
-    const raw = await httpFetchText(url, { accept: acceptHeader, userAgent });
-    const j = JSON.parse(raw);
+  let best = null;
+  const adoptCandidate = (cand) => {
+    if (!cand || !cand.remoteVersion) return;
+    if (!best) {
+      best = { ...cand };
+      return;
+    }
+    const cmp = compareVersions(cand.remoteVersion, best.remoteVersion);
+    if (cmp > 0) {
+      best = {
+        ...cand,
+        pack106ZipUrl: cand.pack106ZipUrl || best.pack106ZipUrl || "",
+      };
+    } else if (cmp === 0) {
+      if (!best.releaseZipUrl && cand.releaseZipUrl) best.releaseZipUrl = cand.releaseZipUrl;
+      if (!best.codeZipUrl && cand.codeZipUrl) best.codeZipUrl = cand.codeZipUrl;
+      if (!best.pack106ZipUrl && cand.pack106ZipUrl) best.pack106ZipUrl = cand.pack106ZipUrl;
+      if ((!best.notes || !Object.keys(best.notes).length) && cand.notes && Object.keys(cand.notes).length) {
+        best.notes = cand.notes;
+      }
+      if (!best.updatedAt && cand.updatedAt) best.updatedAt = cand.updatedAt;
+    }
+  };
+
+  const tryVersionJson = async (url, acceptHeader, extraHeaders = undefined) => {
+    const raw = await httpFetchText(url, {
+      accept: acceptHeader,
+      headers: extraHeaders,
+      userAgent,
+      timeoutMs: 10000,
+    });
+    const j = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (j && typeof j.version === "string" && j.version.trim()) {
-      remoteVersion = j.version.trim().replace(/^[vV]/, "");
-      if (typeof j.zipUrl === "string" && isAllowedArchiveUrl(j.zipUrl)) {
-        zipUrl = j.zipUrl.trim();
+      const candVer = j.version.trim().replace(/^[vV]/, "");
+      let candZipUrl = typeof j.zipUrl === "string" && isAllowedArchiveUrl(j.zipUrl) ? j.zipUrl.trim() : effDefaultZipUrl;
+      if (
+        cleanBranch !== DEFAULT_BRANCH &&
+        candZipUrl === `https://github.com/${repo}/archive/refs/heads/${DEFAULT_BRANCH}.zip`
+      ) {
+        candZipUrl = effDefaultZipUrl;
       }
-      if (typeof j.releaseZipUrl === "string" && isAllowedArchiveUrl(j.releaseZipUrl)) {
-        releaseZipUrl = j.releaseZipUrl.trim();
-      }
-      if (typeof j.codeZipUrl === "string" && isAllowedArchiveUrl(j.codeZipUrl)) {
-        codeZipUrl = j.codeZipUrl.trim();
-      }
-      if (typeof j.pack106ZipUrl === "string" && isAllowedArchiveUrl(j.pack106ZipUrl)) {
-        pack106ZipUrl = j.pack106ZipUrl.trim();
-      }
-      if (j.notes && typeof j.notes === "object") notes = j.notes;
-      if (typeof j.updatedAt === "string") updatedAt = j.updatedAt;
+      adoptCandidate({
+        remoteVersion: candVer,
+        zipUrl: candZipUrl,
+        releaseZipUrl: archiveUrlMatchesVersion(j.releaseZipUrl, candVer) ? j.releaseZipUrl.trim() : "",
+        codeZipUrl: archiveUrlMatchesVersion(j.codeZipUrl, candVer) ? j.codeZipUrl.trim() : "",
+        pack106ZipUrl:
+          typeof j.pack106ZipUrl === "string" && isAllowedArchiveUrl(j.pack106ZipUrl) ? j.pack106ZipUrl.trim() : "",
+        notes: j.notes && typeof j.notes === "object" ? j.notes : {},
+        updatedAt: typeof j.updatedAt === "string" ? j.updatedAt : "",
+      });
       return true;
     }
     return false;
   };
 
-  try {
-    // Prefer GitHub Contents API first (no 5-min raw Fastly CDN staleness)
-    await tryVersionJson(versionApiUrl, "application/vnd.github.raw+json");
-  } catch {}
+  let liveBranchSha = "";
+  let latestRel = null;
 
-  if (!remoteVersion) {
-    try {
-      await tryVersionJson(`${versionJsonUrl}${sep(versionJsonUrl)}${bust}`, "application/json");
-    } catch {
-      // Fallback to parsing VERSION directly from loop-companion.mjs on branch main
+  if (isOfficialGitHubSource) {
+    // 1. Zero-CDN-staleness & zero-API-ratelimit real-time discovery:
+    //    - Git Smart HTTP `info/refs` yields exact millisecond-live `refs/heads/<branch>` 40-char commit SHA
+    //    - GitHub Web `releases/latest` 302 Location yields exact published latest stable release tag (main branch ONLY)
+    const [refsSettled, relSettled] = await Promise.allSettled([
+      fetchLiveGitHubRefs({ repo, branch: cleanBranch, timeoutMs: 8000 }),
+      cleanBranch === DEFAULT_BRANCH
+        ? fetchLatestReleaseRedirectTag({ repo, userAgent, timeoutMs: 8000 })
+        : Promise.resolve(null),
+    ]);
+    if (refsSettled.status === "fulfilled" && refsSettled.value?.branchSha) {
+      liveBranchSha = refsSettled.value.branchSha;
+    }
+    if (cleanBranch === DEFAULT_BRANCH && relSettled.status === "fulfilled" && relSettled.value?.tagVer) {
+      latestRel = relSettled.value;
+    }
+
+    // 2. Fetch version.json by immutable 40-char commit SHA -> 100% Fastly CDN cache miss (0s delay, 0 API quota!)
+    if (liveBranchSha) {
+      try {
+        await tryVersionJson(
+          `https://raw.githubusercontent.com/${repo}/${liveBranchSha}/gemini-loop/version.json`,
+          "application/json"
+        );
+      } catch {}
+
+      // On non-main branches (e.g. private `dev` channel), also cross-check `const VERSION` header in loop-companion.mjs
+      // so commits that bumped `VERSION` before updating `version.json` are still surfaced immediately.
+      if (cleanBranch !== DEFAULT_BRANCH) {
+        try {
+          const headSlice = await httpFetchText(
+            `https://raw.githubusercontent.com/${repo}/${liveBranchSha}/gemini-loop/loop-companion.mjs`,
+            {
+              headers: { Range: "bytes=0-4095" },
+              userAgent,
+              timeoutMs: 8000,
+            }
+          );
+          const mVer = headSlice.match(/const\s+VERSION\s*=\s*"([^"]+)"/);
+          if (mVer && mVer[1]) {
+            adoptCandidate({
+              remoteVersion: mVer[1].trim().replace(/^[vV]/, ""),
+              zipUrl: effDefaultZipUrl,
+              releaseZipUrl: "",
+              codeZipUrl: "",
+              pack106ZipUrl: "",
+              notes: {},
+              updatedAt: "",
+            });
+          }
+        } catch {}
+      }
+    }
+
+    // 3. Cross-check against published `releases/latest` tag (main branch ONLY — never mix stable Releases into dev!)
+    if (cleanBranch === DEFAULT_BRANCH && latestRel && (!best || compareVersions(latestRel.tagVer, best.remoteVersion) > 0)) {
+      const encTag = encodeURIComponent(latestRel.tagRaw);
+      try {
+        await tryVersionJson(
+          `https://raw.githubusercontent.com/${repo}/${encTag}/gemini-loop/version.json`,
+          "application/json"
+        );
+      } catch {}
+      if (!best || compareVersions(latestRel.tagVer, best.remoteVersion) > 0) {
+        adoptCandidate({
+          remoteVersion: latestRel.tagVer,
+          zipUrl: effDefaultZipUrl,
+          releaseZipUrl: `https://github.com/${repo}/releases/download/${encTag}/antigravity-hakimi-theme-${encTag}.zip`,
+          codeZipUrl: `https://github.com/${repo}/releases/download/${encTag}/antigravity-hakimi-code-${encTag}.zip`,
+          pack106ZipUrl: `https://github.com/${repo}/releases/download/${encTag}/antigravity-hakimi-106-pack.zip`,
+          notes: {},
+          updatedAt: "",
+        });
+      }
     }
   }
 
-  if (!remoteVersion) {
-    const jsText = await httpFetchText(`${companionRawUrl}${sep(companionRawUrl)}${bust}`, { userAgent });
+  // 4. Fallback chain when Git Smart HTTP / web redirect are filtered by strict corporate proxies or custom URLs are used
+  if (!best) {
+    try {
+      await tryVersionJson(effVersionApiUrl, "application/vnd.github.raw+json", ghHeaders);
+    } catch {}
+  }
+
+  if (!best) {
+    try {
+      await tryVersionJson(`${effVersionJsonUrl}${sep(effVersionJsonUrl)}${bust}`, "application/json");
+    } catch {}
+  }
+
+  if (!best) {
+    const rawCompUrl =
+      isOfficialGitHubSource && liveBranchSha
+        ? `https://raw.githubusercontent.com/${repo}/${liveBranchSha}/gemini-loop/loop-companion.mjs`
+        : `${effCompanionRawUrl}${sep(effCompanionRawUrl)}${bust}`;
+    const jsText = await httpFetchText(rawCompUrl, { userAgent });
     const m = jsText.match(/const\s+VERSION\s*=\s*"([^"]+)"/);
     if (!m || !m[1]) {
       throw new Error("Could not determine remote version");
     }
-    remoteVersion = m[1].trim().replace(/^[vV]/, "");
+    adoptCandidate({
+      remoteVersion: m[1].trim().replace(/^[vV]/, ""),
+      zipUrl: effDefaultZipUrl,
+      releaseZipUrl: "",
+      codeZipUrl: "",
+      pack106ZipUrl: "",
+      notes: {},
+      updatedAt: "",
+    });
   }
 
-  const hasUpdate = compareVersions(remoteVersion, currentVersion) > 0;
-  return {
+  const curClean = String(currentVersion || "0").trim().replace(/^[vV]/, "");
+  const versionCmp = compareVersions(best.remoteVersion, curClean);
+  const versionUp = versionCmp > 0;
+  const channelSwitch =
+    cleanBranch === DEFAULT_BRANCH &&
+    parseSemverParts(curClean).pre.length > 0 &&
+    parseSemverParts(best.remoteVersion).pre.length === 0 &&
+    curClean.toLowerCase() !== best.remoteVersion.toLowerCase();
+  const cleanCurSha = String(currentCommitSha || "").trim().toLowerCase();
+  const devShaChanged =
+    cleanBranch !== DEFAULT_BRANCH &&
+    Boolean(liveBranchSha) &&
+    (!cleanCurSha || liveBranchSha.toLowerCase() !== cleanCurSha);
+  let devCommitUpdated =
+    cleanBranch !== DEFAULT_BRANCH &&
+    versionCmp === 0 &&
+    Boolean(liveBranchSha) &&
+    Boolean(cleanCurSha) &&
+    liveBranchSha.toLowerCase() !== cleanCurSha;
+
+  // Verify local file Git SHA-1 hashes against the remote tree before deciding whether a pull is needed.
+  let hashDiff = null;
+  const canHashVerify =
+    isOfficialGitHubSource &&
+    Boolean(targetRoot) &&
+    fs.existsSync(path.join(targetRoot, "gemini-loop", "loop-companion.mjs")) &&
+    Boolean(liveBranchSha);
+  const shouldHashVerify =
+    canHashVerify &&
+    (Boolean(verifyHashes) ||
+      versionUp ||
+      channelSwitch ||
+      (cleanBranch !== DEFAULT_BRANCH && versionCmp >= 0 && devShaChanged));
+  if (shouldHashVerify) {
+    try {
+      hashDiff = await diffLocalFilesAgainstRemoteTree({
+        repo,
+        branch: cleanBranch,
+        commitSha: liveBranchSha,
+        targetRoot,
+        preserveCustomWallpaper,
+        userAgent,
+      });
+    } catch {
+      hashDiff = null;
+    }
+  }
+
+  let hasUpdate = versionUp || channelSwitch || devCommitUpdated;
+  if (cleanBranch !== DEFAULT_BRANCH) {
+    if (versionCmp < 0) {
+      // Never offer a downgrade when local dev build is newer than remote dev HEAD.
+      hasUpdate = false;
+      devCommitUpdated = false;
+    } else if (versionCmp === 0 && Boolean(cleanCurSha) && liveBranchSha && liveBranchSha.toLowerCase() === cleanCurSha) {
+      // Remote dev HEAD has not moved since the last verified sync; keep uncommitted local edits untouched.
+      hasUpdate = false;
+      devCommitUpdated = false;
+    } else if (hashDiff && hashDiff.verified) {
+      // On dev, local Git SHA-1 hash verification is the source of truth:
+      // pull ONLY when at least one tracked file's hash actually differs from remote dev HEAD.
+      hasUpdate = hashDiff.changedCount > 0;
+      devCommitUpdated = hashDiff.changedCount > 0 && !versionUp;
+    }
+  } else if (hashDiff && hashDiff.verified && hasUpdate && hashDiff.changedCount === 0) {
+    // On stable, if every tracked file already matches remote main byte-for-byte, no pull is needed.
+    hasUpdate = false;
+  }
+
+  const out = {
     currentVersion: String(currentVersion || "0"),
-    remoteVersion,
+    remoteVersion: best.remoteVersion,
     hasUpdate,
-    zipUrl,
-    releaseZipUrl,
-    codeZipUrl,
-    pack106ZipUrl,
-    notes,
-    updatedAt,
+    channelSwitch,
+    devCommitUpdated,
+    hashVerified: Boolean(hashDiff?.verified),
+    changedFiles: hashDiff?.verified ? hashDiff.changedCount : 0,
+    changedBytes: hashDiff?.verified ? hashDiff.totalBytes : 0,
+    branch: cleanBranch,
+    commitSha: liveBranchSha || "",
+    zipUrl: best.zipUrl || effDefaultZipUrl,
+    releaseZipUrl: best.releaseZipUrl || "",
+    codeZipUrl: best.codeZipUrl || "",
+    pack106ZipUrl: best.pack106ZipUrl || "",
+    notes: best.notes || {},
+    updatedAt: best.updatedAt || "",
     checkedAt: Date.now(),
   };
+  if (includeTreeDiff && hashDiff?.verified) {
+    out.treeDiff = hashDiff;
+  }
+  return out;
 }
 
 export async function extractZipArchive(zipPath, extractDir) {
@@ -536,17 +1700,46 @@ export function findExtractedPackageRoot(extractDir) {
   throw new Error("Invalid update archive: loop-companion.mjs not found inside archive");
 }
 
+// Git and ZIP paths must name ordinary entries beneath the install root on both platforms.
+function checkedUpdatePath(root, relPosix, preserveCustomWallpaper) {
+  if (typeof relPosix !== "string" || !relPosix) throw new Error("Missing update path");
+  let current = root || "";
+  const parts = relPosix.split("/");
+  for (const [i, part] of parts.entries()) {
+    if (!part || /[\\:\0]|[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)) {
+      throw new Error(`Invalid update path: ${relPosix}`);
+    }
+    if (current) current = path.join(current, part);
+    // An existing custom wallpaper may itself be a link. Leave preserved entries untouched.
+    if (i === parts.length - 1 && shouldPreserveRelPath(relPosix, current, preserveCustomWallpaper)) return null;
+    if (current && fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Refusing to follow update symlink: ${relPosix}`);
+    }
+  }
+  return current;
+}
+
 export function shouldPreserveRelPath(relPosix, destPath, preserveCustomWallpaper) {
   if (!relPosix) return true;
-  if (relPosix === ".git" || relPosix.startsWith(".git/")) return true;
-  if (relPosix === "node_modules" || relPosix.startsWith("node_modules/")) return true;
-  if (relPosix === "__MACOSX" || relPosix.startsWith("__MACOSX/")) return true;
-  if (relPosix.includes("/__MACOSX/") || relPosix.endsWith("/__MACOSX")) return true;
+  relPosix = relPosix.toLowerCase();
+  if (/(?:^|\/)(?:\.git|node_modules|__macosx)(?:\/|$)/.test(relPosix)) return true;
+  if (relPosix === ".gitignore" || relPosix === ".gitattributes" || relPosix === ".github" || relPosix.startsWith(".github/")) return true;
   if (relPosix === "gemini-loop/docs/index.bleve" || relPosix.startsWith("gemini-loop/docs/index.bleve/")) return true;
+  if (relPosix === "gemini-loop/.video-cache" || relPosix.startsWith("gemini-loop/.video-cache/")) return true;
   const base = path.posix.basename(relPosix);
-  if (base === ".DS_Store" || base === "Thumbs.db" || base === "desktop.ini" || base.startsWith("._")) return true;
+  if (base === ".ds_store" || base === "thumbs.db" || base === "desktop.ini" || base.startsWith("._")) return true;
   if (base.endsWith(".bleve")) return true;
-  if (base === "prefs.json" || base === "prefs.json.bak" || relPosix === "gemini-loop/prefs.json") return true;
+  if (
+    base === "prefs.json" ||
+    base === "prefs.json.bak" ||
+    base === "last-agy-bin.txt" ||
+    base === ".companion-shutdown" ||
+    base === "local-updater-patch.mjs" ||
+    base === "local-updater-merge-report.json" ||
+    relPosix === "gemini-loop/prefs.json"
+  ) {
+    return true;
+  }
   if (
     base === "floating-pet-win.exe" ||
     relPosix === "gemini-loop/floating-pet-win.exe" ||
@@ -566,6 +1759,13 @@ export function shouldPreserveRelPath(relPosix, destPath, preserveCustomWallpape
   if (
     preserveCustomWallpaper &&
     (relPosix === "themes/custom/bg.mp4" || relPosix === "themes/custom/bg.jpg") &&
+    fs.existsSync(destPath)
+  ) {
+    return true;
+  }
+  if (
+    (/^themes\/gallery\/[^/]+\/bg\.(mp4|jpg)$/i.test(relPosix) ||
+      /^themes\/custom\/user_bg\.(mp4|jpg|jpeg|png|webp|mov|m4v|webm)$/i.test(relPosix)) &&
     fs.existsSync(destPath)
   ) {
     return true;
@@ -591,11 +1791,18 @@ function isPosixExecutableRelPath(relPosix) {
 
 function writeFileAtomicallyRobust(srcPath, destPath, relPosix) {
   const isPosixShell = /\.(?:sh|command)$/i.test(relPosix);
+  const isPowerShell = /\.ps1$/i.test(relPosix);
   const tmpDest = `${destPath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
   const copyInto = (target) => {
     if (isPosixShell) {
       const txt = fs.readFileSync(srcPath, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       fs.writeFileSync(target, txt, "utf8");
+    } else if (isPowerShell || /\.(?:bat|cmd|vbs)$/i.test(relPosix)) {
+      // PowerShell 5.1 on Chinese/CJK Windows (GBK/CP936) requires UTF-8 BOM + CRLF to parse non-ASCII strings cleanly
+      let txt = fs.readFileSync(srcPath, "utf8");
+      if (txt.charCodeAt(0) === 0xfeff) txt = txt.slice(1);
+      txt = txt.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n/g, "\r\n");
+      fs.writeFileSync(target, (isPowerShell ? "\uFEFF" : "") + txt, "utf8");
     } else {
       fs.copyFileSync(srcPath, target);
     }
@@ -605,12 +1812,8 @@ function writeFileAtomicallyRobust(srcPath, destPath, relPosix) {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       copyInto(tmpDest);
-      try {
-        fs.renameSync(tmpDest, destPath);
-      } catch (renErr) {
-        try { if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest); } catch {}
-        copyInto(destPath);
-      }
+      // A direct write on rename failure can truncate the live file. Retry the atomic swap instead.
+      fs.renameSync(tmpDest, destPath);
       lastErr = null;
       break;
     } catch (err) {
@@ -635,34 +1838,137 @@ function writeFileAtomicallyRobust(srcPath, destPath, relPosix) {
   } catch {}
 }
 
-export function copyTreeSafe(srcRoot, destRoot, { preserveCustomWallpaper = false } = {}) {
-  const stats = { copied: 0, skipped: 0, copiedFiles: [], skippedFiles: [] };
-
-  const walk = (curSrc, relDir) => {
-    const entries = fs.readdirSync(curSrc, { withFileTypes: true });
-    for (const ent of entries) {
+function collectUpdateTree(srcRoot, destRoot, preserveCustomWallpaper = false) {
+  const files = [];
+  const directories = [];
+  const skippedFiles = [];
+  if (!fs.lstatSync(srcRoot).isDirectory() || (destRoot && fs.lstatSync(destRoot, { throwIfNoEntry: false })?.isSymbolicLink())) {
+    throw new Error("Invalid update directory or symlink");
+  }
+  const walk = (dir, relDir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const relPosix = relDir ? `${relDir}/${ent.name}` : ent.name;
-      const srcPath = path.join(curSrc, ent.name);
-      const destPath = path.join(destRoot, relPosix.split("/").join(path.sep));
-      if (shouldPreserveRelPath(relPosix, destPath, preserveCustomWallpaper)) {
-        stats.skipped += 1;
-        stats.skippedFiles.push(relPosix);
+      const full = path.join(dir, ent.name);
+      const destPath = checkedUpdatePath(destRoot, relPosix, preserveCustomWallpaper);
+      if (destPath === null) {
+        skippedFiles.push(relPosix);
         continue;
       }
       if (ent.isDirectory()) {
-        fs.mkdirSync(destPath, { recursive: true });
-        walk(srcPath, relPosix);
+        directories.push(destPath);
+        walk(full, relPosix);
       } else if (ent.isFile()) {
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        writeFileAtomicallyRobust(srcPath, destPath, relPosix);
-        stats.copied += 1;
-        stats.copiedFiles.push(relPosix);
+        files.push({ full, relPosix, destPath });
+      } else {
+        throw new Error(`Unsupported update entry: ${relPosix}`);
       }
     }
   };
-
   walk(srcRoot, "");
-  return stats;
+  return { files, directories, skippedFiles };
+}
+
+export function copyTreeSafe(srcRoot, destRoot, { preserveCustomWallpaper = false } = {}) {
+  const { files, directories, skippedFiles } = collectUpdateTree(srcRoot, destRoot, preserveCustomWallpaper);
+  fs.mkdirSync(destRoot, { recursive: true });
+  for (const dir of directories) fs.mkdirSync(dir, { recursive: true });
+  // Publish the entry point and version only after their dependencies are in place.
+  const priority = ({ relPosix }) => {
+    if (/^(?:gemini-loop\/)?version\.json$/i.test(relPosix)) return 2;
+    if (/^(?:gemini-loop\/)?loop-companion\.mjs$/i.test(relPosix)) return 1;
+    return 0;
+  };
+  files.sort((a, b) => priority(a) - priority(b));
+  for (const { full, destPath, relPosix } of files) {
+    writeFileAtomicallyRobust(full, destPath, relPosix);
+  }
+  return { copied: files.length, skipped: skippedFiles.length, copiedFiles: files.map((f) => f.relPosix), skippedFiles };
+}
+
+export async function validateStagedUpdateTree({ copySrc, copyDest, targetRoot, preserveCustomWallpaper } = {}) {
+  const errors = [];
+  if (!copySrc || !fs.existsSync(copySrc)) {
+    return { ok: false, errors: ["Missing staged update directory"] };
+  }
+  let files;
+  try {
+    files = collectUpdateTree(copySrc, copyDest, preserveCustomWallpaper).files;
+  } catch (err) {
+    return { ok: false, errors: [err.message] };
+  }
+
+  for (const f of files) {
+    const lower = f.relPosix.toLowerCase();
+    const base = path.posix.basename(lower);
+    if (lower.endsWith(".mjs")) {
+      try {
+        await execFileAsync(process.execPath, ["--check", f.full], { windowsHide: true, timeout: 15000 });
+        // --check alone accepts missing imports. Check the companion's static
+        // sibling imports against the staged + installed files without running it.
+        if (copyDest && /^(?:gemini-loop\/)?[^/]+\.mjs$/.test(lower)) {
+          const source = fs.readFileSync(f.full, "utf8");
+          const sibling = /^import\s+(?:[^;"']*?\s+from\s+)?["']\.\/([^/"'\\:]+\.mjs)["']/gm;
+          for (const [, name] of source.matchAll(sibling)) {
+            const hasModule = [f.full, f.destPath].some(entry =>
+              fs.lstatSync(path.join(path.dirname(entry), name), { throwIfNoEntry: false })?.isFile());
+            if (!hasModule) errors.push(f.relPosix + ": missing module " + name);
+          }
+        }
+      } catch (err) {
+        errors.push(`${f.relPosix}: ${String(err?.stderr || err?.message || err).trim().slice(0, 400)}`);
+      }
+    } else if (
+      lower.endsWith(".json") &&
+      (base === "version.json" || base === "manifest.json" || base === "expansion-manifest.json" || lower.startsWith("gemini-loop/"))
+    ) {
+      try {
+        JSON.parse(fs.readFileSync(f.full, "utf8").replace(/^\uFEFF/, ""));
+      } catch (err) {
+        errors.push(`${f.relPosix}: invalid JSON (${err?.message || err})`);
+      }
+    }
+  }
+
+  // Verify staged updater.mjs export contract in an isolated temp probe directory if included
+  const isFlat =
+    Boolean(copyDest && targetRoot) &&
+    path.resolve(copyDest).toLowerCase() === path.resolve(path.join(targetRoot, "gemini-loop")).toLowerCase();
+  const stagedUpdater = isFlat ? path.join(copySrc, "updater.mjs") : path.join(copySrc, "gemini-loop", "updater.mjs");
+  if (errors.length === 0 && fs.existsSync(stagedUpdater)) {
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hakimi-updater-probe-"));
+    try {
+      const overlay = (dir) => {
+        if (!dir || !fs.existsSync(dir)) return;
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!ent.isFile() || ent.name.startsWith("._") || ent.name.includes(".tmp-")) continue;
+          const lo = ent.name.toLowerCase();
+          if (!lo.endsWith(".mjs") && !lo.endsWith(".js") && !lo.endsWith(".json")) continue;
+          if (lo === "prefs.json" || lo === "prefs.json.bak") continue;
+          fs.copyFileSync(path.join(dir, ent.name), path.join(probeDir, ent.name));
+        }
+      };
+      if (targetRoot) overlay(path.join(targetRoot, "gemini-loop"));
+      overlay(path.dirname(stagedUpdater));
+      const probeUrl = pathToFileURL(path.join(probeDir, "updater.mjs")).href;
+      const probeCode = `
+        const m = await import(${JSON.stringify(probeUrl)});
+        for (const k of ["readLocalVersionMeta", "checkRemoteVersion", "applyUpdateFromUrl", "installPack106FromUrl"]) {
+          if (typeof m[k] !== "function") { console.error("Missing export: " + k); process.exit(2); }
+        }
+        process.exit(0);
+      `;
+      await execFileAsync(process.execPath, ["--input-type=module", "-e", probeCode], {
+        windowsHide: true,
+        timeout: 15000,
+      });
+    } catch (err) {
+      errors.push(`updater.mjs contract: ${String(err?.stderr || err?.message || err).trim().slice(0, 400)}`);
+    } finally {
+      try { fs.rmSync(probeDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
 }
 
 export async function applyUpdateFromUrl({
@@ -673,6 +1979,7 @@ export async function applyUpdateFromUrl({
   branch = DEFAULT_BRANCH,
   targetRoot,
   preserveCustomWallpaper = false,
+  prefetchedTreeDiff = null,
   versionJsonPath,
   onStage,
   userAgent,
@@ -750,10 +2057,48 @@ export async function applyUpdateFromUrl({
     let method = "";
     let deltaResult = null;
     let extractedZip = false;
+    let deltaApiFailed = false;
     let lastErr = null;
 
-    // Strategy 1: ~900KB code-only release zip (<1s, exact Content-Length) when heavy media already exists locally
-    if (validCodeZip) {
+    // Strategy 1: Ultra-fast GitHub Tree delta sync first for small code-only updates (<=24 files & <=12MB)
+    // Avoids downloading a ~50MB code+sheets archive when only JS/HTML/JSON files changed.
+    if (hasLocalHeavyAssets) {
+      try {
+        deltaResult = await tryFastDeltaSync({
+          repo,
+          branch,
+          targetRoot,
+          workDir,
+          preserveCustomWallpaper,
+          prefetchedTreeDiff,
+          maxFiles: 24,
+          maxTotalBytes: 12 * 1024 * 1024,
+          userAgent,
+          onProgress: ({ pct, received, total, changedCount }) => {
+            emit({
+              stage: "downloading",
+              progressPct: pct,
+              downloadedBytes: received,
+              totalBytes: total,
+              changedFiles: changedCount,
+              updateMethod: "delta",
+            });
+          },
+        });
+        if (deltaResult) {
+          copySrc = deltaResult.srcRoot;
+          copyDest = targetRoot;
+          method = "delta";
+        }
+      } catch (err) {
+        lastErr = err;
+        deltaApiFailed = true;
+        deltaResult = null;
+      }
+    }
+
+    // Strategy 2: Code+core-sheets release zip (single compressed stream, exact Content-Length) when heavy wallpaper exists locally
+    if (!deltaResult && validCodeZip) {
       try {
         await downloadZipWithRetries(validCodeZip, "code-zip", 2);
         emit({ stage: "extracting", progressPct: 72, updateMethod: "code-zip" });
@@ -770,8 +2115,8 @@ export async function applyUpdateFromUrl({
       }
     }
 
-    // Strategy 2: Fast SHA-compared GitHub Tree delta sync (when codeZipUrl is missing/404)
-    if (!extractedZip && hasLocalHeavyAssets) {
+    // Strategy 3: Larger delta sync fallback (up to 96 files) if codeZipUrl is missing/404 and GitHub API is healthy
+    if (!extractedZip && !deltaResult && !deltaApiFailed && hasLocalHeavyAssets) {
       try {
         deltaResult = await tryFastDeltaSync({
           repo,
@@ -779,6 +2124,9 @@ export async function applyUpdateFromUrl({
           targetRoot,
           workDir,
           preserveCustomWallpaper,
+          prefetchedTreeDiff,
+          maxFiles: 96,
+          maxTotalBytes: 0,
           userAgent,
           onProgress: ({ pct, received, total, changedCount }) => {
             emit({
@@ -827,16 +2175,44 @@ export async function applyUpdateFromUrl({
       }
     }
 
-    emit({ stage: "overwriting", progressPct: 86, updateMethod: method });
+    emit({ stage: "extracting", progressPct: 83, updateMethod: method });
+    const stageValidation = await validateStagedUpdateTree({ copySrc, copyDest, targetRoot, preserveCustomWallpaper });
+    if (!stageValidation.ok) {
+      throw new Error(`Staged update validation failed: ${stageValidation.errors.join(" | ")}`);
+    }
+
+    emit({ stage: "overwriting", progressPct: 88, updateMethod: method });
     const copyStats = copyTreeSafe(copySrc, copyDest, { preserveCustomWallpaper });
     const newMeta = readLocalVersionMeta(versionJsonPath || path.join(targetRoot, "gemini-loop", "version.json"), "");
+    let installedVersion = newMeta.version || "";
+    try {
+      const compPath = path.join(targetRoot, "gemini-loop", "loop-companion.mjs");
+      if (fs.existsSync(compPath)) {
+        const fd = fs.openSync(compPath, "r");
+        try {
+          const headBuf = Buffer.alloc(4096);
+          const n = fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+          const headStr = headBuf.toString("utf8", 0, n);
+          const mVer = headStr.match(/const\s+VERSION\s*=\s*"([^"]+)"/);
+          if (mVer && mVer[1]) {
+            const compVer = mVer[1].trim().replace(/^[vV]/, "");
+            if (!installedVersion || compareVersions(compVer, installedVersion) > 0) {
+              installedVersion = compVer;
+            }
+          }
+        } finally {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+    } catch {}
 
     return {
       ok: true,
       copyStats,
       method,
       changedCount: deltaResult ? deltaResult.changedCount : copyStats.copied,
-      installedVersion: newMeta.version || "",
+      installedVersion,
+      commitSha: deltaResult?.commitSha || "",
     };
   } finally {
     try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
@@ -913,21 +2289,105 @@ export async function installPack106FromUrl({
       }
     } catch {}
 
-    const webpRe = /^[a-z0-9_]+_[01]\.webp$/;
+    const CORE_16_CLIPS = new Set([
+      "idle", "click_happy", "click_shy", "click_tickle", "click_tsundere", "click_wave",
+      "drag", "eat_token", "move_step", "turn",
+      "work_think", "work_tool", "work_wait", "work_result", "work_success", "work_error",
+    ]);
+    const parseLayoutGen = (v) => {
+      const m = String(v || "").match(/esrgan(\d+)/i);
+      return m ? Number(m[1]) : 0;
+    };
+
+    const extManifestCandidates = [
+      path.join(extractDir, "expansion-manifest.json"),
+      ...candidateDirs.map((d) => path.join(d, "expansion-manifest.json")),
+    ];
+    const extManifestPath = extManifestCandidates.find((p) => fs.existsSync(p));
+    if (!extManifestPath) {
+      throw new Error("Invalid 106-action pack archive: missing expansion-manifest.json");
+    }
+    let extMan = null;
+    try {
+      extMan = JSON.parse(fs.readFileSync(extManifestPath, "utf8"));
+    } catch (err) {
+      throw new Error(`Corrupt expansion-manifest.json in 106-action pack: ${err?.message || err}`);
+    }
+    const extClips = extMan?.clips || extMan;
+    if (!extClips || typeof extClips !== "object" || Array.isArray(extClips)) {
+      throw new Error("Invalid expansion-manifest.json: missing clips catalog");
+    }
+
+    const localManifestPath = path.join(sheetsDir, "manifest.json");
+    let localMan = null;
+    if (fs.existsSync(localManifestPath)) {
+      try {
+        localMan = JSON.parse(fs.readFileSync(localManifestPath, "utf8"));
+      } catch (err) {
+        throw new Error(`Corrupt local manifest.json in sheetsDir: ${err?.message || err}`);
+      }
+      if (
+        !localMan ||
+        typeof localMan !== "object" ||
+        Array.isArray(localMan) ||
+        !localMan.clips ||
+        typeof localMan.clips !== "object" ||
+        Array.isArray(localMan.clips) ||
+        ![...CORE_16_CLIPS].every((k) => localMan.clips[k] && typeof localMan.clips[k] === "object" && Array.isArray(localMan.clips[k].files) && localMan.clips[k].files.length > 0)
+      ) {
+        throw new Error("Invalid local manifest.json structure in sheetsDir");
+      }
+    }
+    const localGen = parseLayoutGen(localMan?.layoutVersion);
+    const extGen = parseLayoutGen(extMan?.layoutVersion);
+    const protectHigherLocalGen = localGen > 0 && extGen < localGen;
+
+    const webpRe = /^([a-z0-9_]+)_[01]\.webp$/;
+    const expectedWebps = new Set();
+    let nonCoreClipCount = 0;
+    for (const [clipName, meta] of Object.entries(extClips)) {
+      if (CORE_16_CLIPS.has(clipName)) continue;
+      if (!meta || !Array.isArray(meta.files) || meta.files.length === 0) continue;
+      nonCoreClipCount += 1;
+      for (const fn of meta.files) {
+        const m = String(fn || "").match(webpRe);
+        if (!m || CORE_16_CLIPS.has(m[1])) {
+          throw new Error(`Invalid expansion file entry in expansion-manifest.json: ${fn}`);
+        }
+        expectedWebps.add(fn);
+      }
+    }
+    // Validate expansion-manifest.json independently BEFORE unioning localMan.clips!
+    if (nonCoreClipCount < 90 || expectedWebps.size < 92) {
+      throw new Error(`Invalid 106-action pack archive: expected at least 90 expansion clips / 92 sheets, got ${nonCoreClipCount} clips / ${expectedWebps.size} sheets`);
+    }
+    if (localMan?.clips) {
+      for (const [clipName, meta] of Object.entries(localMan.clips)) {
+        if (CORE_16_CLIPS.has(clipName)) continue;
+        if (meta && Array.isArray(meta.files)) {
+          for (const fn of meta.files) {
+            const m = String(fn || "").match(webpRe);
+            if (m && !CORE_16_CLIPS.has(m[1])) expectedWebps.add(fn);
+          }
+        }
+      }
+    }
+
     const foundFiles = [];
     const seen = new Set();
     for (const dir of candidateDirs) {
       if (!fs.existsSync(dir)) continue;
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
         if (!ent.isFile()) continue;
-        if (!webpRe.test(ent.name)) continue;
+        if (!expectedWebps.has(ent.name)) continue; // Strictly whitelist expected expansion WebPs only!
         if (seen.has(ent.name)) continue;
         seen.add(ent.name);
         foundFiles.push({ name: ent.name, src: path.join(dir, ent.name) });
       }
     }
-    if (foundFiles.length < 40) {
-      throw new Error(`Invalid 106-action pack archive: only ${foundFiles.length} webp sheets found`);
+    if (foundFiles.length !== expectedWebps.size) {
+      const missing = [...expectedWebps].filter((fn) => !seen.has(fn));
+      throw new Error(`Incomplete 106-action pack archive: missing ${missing.length} expected sheets (${missing.slice(0, 5).join(", ")})`);
     }
 
     fs.mkdirSync(sheetsDir, { recursive: true });
@@ -935,8 +2395,12 @@ export async function installPack106FromUrl({
     let copied = 0;
     for (let i = 0; i < foundFiles.length; i++) {
       const f = foundFiles[i];
-      writeFileAtomicallyRobust(f.src, path.join(sheetsDir, f.name), `gemini-loop/sheets/${f.name}`);
-      copied += 1;
+      const destPath = path.join(sheetsDir, f.name);
+      // Do not downgrade already-upgraded local sheets (e.g. esrgan8+) with an older pack archive unless missing on disk
+      if (!protectHigherLocalGen || !fs.existsSync(destPath)) {
+        writeFileAtomicallyRobust(f.src, destPath, `gemini-loop/sheets/${f.name}`);
+        copied += 1;
+      }
       if (i % 8 === 0 || i === foundFiles.length - 1) {
         emit({
           stage: "installing",
@@ -945,37 +2409,39 @@ export async function installPack106FromUrl({
       }
     }
 
-    // Ensure local manifest.json contains all expansion clip definitions if needed
-    const extManifestCandidates = [
-      path.join(extractDir, "expansion-manifest.json"),
-      ...candidateDirs.map((d) => path.join(d, "expansion-manifest.json")),
-    ];
-    const extManifestPath = extManifestCandidates.find((p) => fs.existsSync(p));
-    const localManifestPath = path.join(sheetsDir, "manifest.json");
-    if (extManifestPath && fs.existsSync(localManifestPath)) {
-      try {
-        const localMan = JSON.parse(fs.readFileSync(localManifestPath, "utf8"));
-        const extMan = JSON.parse(fs.readFileSync(extManifestPath, "utf8"));
-        const extClips = extMan?.clips || extMan;
-        if (localMan?.clips && extClips && typeof extClips === "object") {
-          let added = 0;
-          for (const [clipName, meta] of Object.entries(extClips)) {
-            if (!localMan.clips[clipName] && meta && Array.isArray(meta.files)) {
-              localMan.clips[clipName] = meta;
-              added += 1;
-            }
-          }
-          if (added > 0) {
-            const tmpM = `${localManifestPath}.tmp-${process.pid}`;
-            fs.writeFileSync(tmpM, JSON.stringify(localMan, null, 2), "utf8");
-            try { fs.renameSync(tmpM, localManifestPath); } catch {
-              fs.copyFileSync(tmpM, localManifestPath);
-              try { fs.unlinkSync(tmpM); } catch {}
+    // Ensure local manifest.json contains all expansion clip definitions without downgrading higher-version FPS/duration
+    if (extMan && localMan?.clips) {
+      const extClips = extMan?.clips || extMan;
+      if (extClips && typeof extClips === "object") {
+        let changed = 0;
+        for (const [clipName, meta] of Object.entries(extClips)) {
+          if (CORE_16_CLIPS.has(clipName)) continue;
+          if (meta && Array.isArray(meta.files)) {
+            const cur = localMan.clips[clipName];
+            const nextMeta = (protectHigherLocalGen && cur && typeof cur.fps === "number")
+              ? { ...meta, fps: cur.fps, duration: cur.duration ?? +(Number(meta.frames || 72) / cur.fps).toFixed(3) }
+              : meta;
+            const prevJson = cur ? JSON.stringify(cur) : "";
+            if (prevJson !== JSON.stringify(nextMeta)) {
+              localMan.clips[clipName] = nextMeta;
+              changed += 1;
             }
           }
         }
-      } catch {}
+        if (changed > 0) {
+          const tmpM = `${localManifestPath}.tmp-${process.pid}`;
+          fs.writeFileSync(tmpM, JSON.stringify(localMan, null, 2), "utf8");
+          try { fs.renameSync(tmpM, localManifestPath); } catch {
+            fs.copyFileSync(tmpM, localManifestPath);
+            try { fs.unlinkSync(tmpM); } catch {}
+          }
+        }
+      }
     }
+
+    try {
+      fs.writeFileSync(path.join(sheetsDir, ".pack106-esrgan8.stamp"), "wide-3x2-esrgan8\n", "utf8");
+    } catch {}
 
     emit({ stage: "done", progressPct: 100 });
     return { ok: true, copied };

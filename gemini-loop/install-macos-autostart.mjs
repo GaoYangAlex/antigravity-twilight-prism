@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { companionPort } from "./companion-http.mjs";
 
 if (process.platform !== "darwin") {
   console.error("[Hakimi macOS Setup] This installer is for macOS only.");
@@ -11,12 +12,16 @@ if (process.platform !== "darwin") {
 }
 
 const args = new Set(process.argv.slice(2));
+if ([...args].some(arg => !["--with-launcher", "--launcher-only"].includes(arg))) {
+  console.error("Usage: node install-macos-autostart.mjs [--with-launcher | --launcher-only]");
+  process.exit(1);
+}
 const WITH_LAUNCHER = args.has("--with-launcher") || args.has("--launcher-only");
 const LAUNCHER_ONLY = args.has("--launcher-only");
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
-const PORT = Number(process.env.HAKIMI_PORT) || 19829;
-const APP_NAME = "Antigravity (哈基米).app";
+const PORT = companionPort();
+const APP_NAME = "Antigravity 小窝.app";
 
 function log(msg) {
   console.log(`[Hakimi macOS Setup] ${msg}`);
@@ -78,6 +83,7 @@ function installLauncherApp(nodeBin) {
   // Copy native Antigravity icon so Dock / Spotlight / Launchpad look 100% native
   const agyApp = findAntigravityApp();
   const iconCandidates = [
+    path.join(BASE_DIR, "assets", "xiaowo-icon.icns"),
     path.join(agyApp, "Contents", "Resources", "icon.icns"),
     path.join(agyApp, "Contents", "Resources", "Antigravity.icns"),
     path.join(agyApp, "Contents", "Resources", "electron.icns"),
@@ -116,7 +122,7 @@ function installLauncherApp(nodeBin) {
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Antigravity (哈基米)</string>
+  <string>Antigravity 小窝</string>
   <key>CFBundleExecutable</key>
   <string>launch</string>
   <key>CFBundleIconFile</key>
@@ -126,7 +132,7 @@ function installLauncherApp(nodeBin) {
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Antigravity (哈基米)</string>
+  <string>Antigravity 小窝</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -148,7 +154,7 @@ function installLauncherApp(nodeBin) {
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 BASE_DIR=${shSingleQuote(BASE_DIR)}
 NODE_BIN=${shSingleQuote(nodeBin)}
-PORT="${PORT}"
+export HAKIMI_PORT="${PORT}"
 
 if [ ! -x "$NODE_BIN" ]; then
   NODE_BIN="$(command -v node || true)"
@@ -163,7 +169,11 @@ if [ -z "$NODE_BIN" ]; then
 fi
 
 # 1. Ensure Hakimi companion daemon is running
-if ! /usr/bin/curl -sf --max-time 1 "http://127.0.0.1:\${PORT}/health" >/dev/null 2>&1; then
+if ! "$NODE_BIN" --input-type=module -e '
+  import { pathToFileURL } from "node:url";
+  const { probeCompanion } = await import(pathToFileURL(process.argv[1]));
+  if (!await probeCompanion(Number(process.env.HAKIMI_PORT))) process.exitCode = 1;
+' "$BASE_DIR/companion-http.mjs" >/dev/null 2>&1; then
   UID_NUM="$(/usr/bin/id -u)"
   STARTED_LOOP=0
   for pl in "$HOME/Library/LaunchAgents/"*hakimi*loop*.plist; do
@@ -204,7 +214,7 @@ fi
 if [ -x "$NODE_BIN" ] && [ -f "$BASE_DIR/relaunch-antigravity-themed.mjs" ]; then
   exec "$NODE_BIN" "$BASE_DIR/relaunch-antigravity-themed.mjs" --smart
 else
-  exec /usr/bin/open -a "/Applications/Antigravity.app" --args --remote-debugging-port=0 --remote-allow-origins=*
+  exec /usr/bin/open -a ${shSingleQuote(agyApp)} --args --remote-debugging-port=0 --remote-debugging-address=127.0.0.1
 fi
 `;
   const launchPath = path.join(macosDir, "launch");
@@ -305,13 +315,16 @@ function ensureLaunchAgents(nodeBin) {
   <string>${xmlEscape(path.join(BASE_DIR, "companion.log"))}</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HAKIMI_PORT</key>
+    <string>${PORT}</string>
     <key>PATH</key>
     <string>${xmlEscape(envPath)}</string>${extraEnvXml}
   </dict>
 </dict>
 </plist>
 `;
-    fs.writeFileSync(loopPlistPath, loopPlist, "utf8");
+    // Proxy variables may include credentials.
+    fs.writeFileSync(loopPlistPath, loopPlist, { encoding: "utf8", mode: 0o600 });
     try { execFileSync("/bin/launchctl", ["bootout", `gui/${uid}`, loopPlistPath], { stdio: "ignore" }); } catch {}
     try { execFileSync("/bin/launchctl", ["bootstrap", `gui/${uid}`, loopPlistPath], { stdio: "ignore" }); } catch {}
     log(`Installed macOS LaunchAgent: ${loopPlistPath}`);
@@ -345,6 +358,11 @@ function ensureLaunchAgents(nodeBin) {
   <string>${xmlEscape(path.join(BASE_DIR, "floating-pet.log"))}</string>
   <key>StandardErrorPath</key>
   <string>${xmlEscape(path.join(BASE_DIR, "floating-pet.log"))}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HAKIMI_PORT</key>
+    <string>${PORT}</string>
+  </dict>
 </dict>
 </plist>
 `;
@@ -359,19 +377,21 @@ function ensureLaunchAgents(nodeBin) {
 
 function removeLegacyLauncherApp() {
   for (const dir of ["/Applications", path.join(HOME, "Applications")]) {
-    const appPath = path.join(dir, APP_NAME);
-    if (!fs.existsSync(appPath)) continue;
-    try {
-      execFileSync(
-        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-        ["-u", appPath],
-        { stdio: "ignore", timeout: 5000 }
-      );
-    } catch {}
-    try {
-      fs.rmSync(appPath, { recursive: true, force: true });
-      log(`Removed duplicate macOS launcher app: ${appPath}`);
-    } catch {}
+    for (const name of [...new Set([APP_NAME, "Antigravity (哈基米).app"])]) {
+      const appPath = path.join(dir, name);
+      if (!fs.existsSync(appPath)) continue;
+      try {
+        execFileSync(
+          "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+          ["-u", appPath],
+          { stdio: "ignore", timeout: 5000 }
+        );
+      } catch {}
+      try {
+        fs.rmSync(appPath, { recursive: true, force: true });
+        log(`Removed duplicate macOS launcher app: ${appPath}`);
+      } catch {}
+    }
   }
 }
 

@@ -5,6 +5,8 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { companionPort, probeCompanion } from "./companion-http.mjs";
+import { localSocket } from "./companion-cdp.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -106,24 +108,31 @@ async function waitPidsGone(pids, maxMs) {
 
 let ownsRelaunchLock = false;
 function acquireRelaunchLock() {
-  try {
-    if (fs.existsSync(RELAUNCH_LOCK_FILE)) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(RELAUNCH_LOCK_FILE, "utf8"));
-        const pid = Number(raw?.pid);
-        const ts = Number(raw?.ts) || 0;
-        if (pid > 0 && pid !== process.pid && Date.now() - ts < 30000 && isPidAlive(pid)) {
-          log(`Another relaunch script is already active (pid=${pid}); skipping duplicate invocation.`);
-          return false;
-        }
-      } catch {}
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(RELAUNCH_LOCK_FILE, JSON.stringify({ pid: process.pid, ts: Date.now() }), { flag: "wx" });
+      ownsRelaunchLock = true;
+      return true;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
     }
-    fs.writeFileSync(RELAUNCH_LOCK_FILE, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
-    ownsRelaunchLock = true;
-    return true;
-  } catch {
-    return true;
+    if (attempt) return false;
+    try {
+      const text = fs.readFileSync(RELAUNCH_LOCK_FILE, "utf8");
+      let pid;
+      try { pid = Number(JSON.parse(text)?.pid); } catch {}
+      // An empty file may still be in the exclusive writer's hands.
+      if ((!pid && Date.now() - fs.statSync(RELAUNCH_LOCK_FILE).mtimeMs < 30000) ||
+          (pid !== process.pid && isPidAlive(pid))) {
+        log("Another relaunch script is already active; skipping duplicate invocation.");
+        return false;
+      }
+      if (fs.readFileSync(RELAUNCH_LOCK_FILE, "utf8") === text) fs.unlinkSync(RELAUNCH_LOCK_FILE);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
   }
+  return false;
 }
 
 function releaseRelaunchLock() {
@@ -457,9 +466,9 @@ async function quitAntigravity(agyBin) {
         log(`taskkill graceful note: ${e?.message || e}`);
       }
       if (numericPids.length > 0) {
-        await waitPidsGone(numericPids, 4500);
+        await waitPidsGone(numericPids, 2400);
       } else {
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 8; i++) {
           if (!(await isAgyRunning(agyBin))) break;
           await sleep(250);
         }
@@ -535,13 +544,16 @@ function hasAnyLockFile() {
   return false;
 }
 
-function readDetectedPort() {
+async function findLiveCdpPort() {
   for (const dir of AGY_DATA_DIRS) {
     const portFile = path.join(dir, "DevToolsActivePort");
     try {
       if (fs.existsSync(portFile)) {
         const line = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/)[0];
-        if (line && /^\d+$/.test(line)) return { port: line, file: portFile };
+        const port = Number(line);
+        if (/^\d+$/.test(line) && port > 0 && port <= 65535 && await isCdpPortAlive(port)) {
+          return { port, file: portFile };
+        }
       }
     } catch {}
   }
@@ -550,19 +562,21 @@ function readDetectedPort() {
 
 async function isCdpPortAlive(port) {
   if (!port || typeof globalThis.fetch !== "function") return false;
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 1200);
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: ctrl.signal });
-    return res.ok;
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(1200), redirect: "error",
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return false;
+    }
+    return localSocket((await res.json())?.webSocketDebuggerUrl, port);
   } catch {
     return false;
-  } finally {
-    clearTimeout(t);
   }
 }
 
-async function focusAntigravity(agyBin) {
+async function focusAntigravity(agyBin, waitWindowMs = 0) {
   if (IS_MAC) {
     const appBundleMatch = agyBin.match(/^(.*\.app)(?:\/Contents\/MacOS\/[^/]+)?$/);
     const appBundle = appBundleMatch ? appBundleMatch[1] : "/Applications/Antigravity.app";
@@ -573,17 +587,27 @@ async function focusAntigravity(agyBin) {
   }
   if (IS_WIN) {
     try {
+      const tries = Math.max(1, Math.min(20, Math.ceil((Number(waitWindowMs) || 0) / 200) || 1));
       const psFocus =
         "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; " +
         "public static class GhWinFocus { " +
         "[DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); " +
         "[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); " +
+        "[DllImport(\"user32.dll\")] public static extern bool BringWindowToTop(IntPtr hWnd); " +
         "[DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr hWnd); }'; " +
-        "$p = Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; " +
-        "if ($p) { if ([GhWinFocus]::IsIconic($p.MainWindowHandle)) { [void][GhWinFocus]::ShowWindowAsync($p.MainWindowHandle, 9) }; [void][GhWinFocus]::SetForegroundWindow($p.MainWindowHandle) }";
+        `for ($i = 0; $i -lt ${tries}; $i++) { ` +
+        "  $p = Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; " +
+        "  if ($p) { " +
+        "    if ([GhWinFocus]::IsIconic($p.MainWindowHandle)) { [void][GhWinFocus]::ShowWindowAsync($p.MainWindowHandle, 9) }; " +
+        "    [void][GhWinFocus]::BringWindowToTop($p.MainWindowHandle); " +
+        "    [void][GhWinFocus]::SetForegroundWindow($p.MainWindowHandle); " +
+        "    exit 0 " +
+        "  }; " +
+        "  Start-Sleep -Milliseconds 200 " +
+        "}";
       await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psFocus], {
         windowsHide: true,
-        timeout: 4500,
+        timeout: Math.max(4500, tries * 250 + 2500),
       });
     } catch {}
   }
@@ -598,6 +622,22 @@ function tokenizeCommandLine(rawCmd) {
   let quoteChar = '"';
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
+    if (IS_WIN && ch === "\\") {
+      // A quoted Windows path ending in a backslash uses two backslashes
+      // before the closing quote. An odd last slash escapes that quote.
+      let end = i + 1;
+      while (s[end] === "\\") end++;
+      if (s[end] === '"') {
+        cur += "\\".repeat(Math.floor((end - i) / 2));
+        if ((end - i) % 2) cur += '"';
+        else inQuotes = !inQuotes;
+        i = end;
+      } else {
+        cur += s.slice(i, end);
+        i = end - 1;
+      }
+      continue;
+    }
     if (inQuotes) {
       if (ch === "\\" && i + 1 < s.length && s[i + 1] === quoteChar) {
         cur += quoteChar;
@@ -639,14 +679,21 @@ function extractPreservedUserArgs(rawCmd, agyBin = "", isArgsOnly = false) {
     const low = tok.toLowerCase();
     if (
       low === "--remote-debugging-port" ||
+      low === "--remote-debugging-address" ||
       low === "--remote-allow-origins"
     ) {
-      i++; // skip value token
+      if (tokens[i + 1] && !tokens[i + 1].startsWith("-")) i++;
       continue;
     }
     if (
+      low === "--remote-debugging-pipe" ||
+      low.startsWith("--remote-debugging-pipe=") ||
       low.startsWith("--remote-debugging-port=") ||
+      low.startsWith("--remote-debugging-address=") ||
       low.startsWith("--remote-allow-origins=") ||
+      low === "--disable-gpu" ||
+      low === "--disable-gpu-compositing" ||
+      low === "--disable-accelerated-2d-canvas" ||
       low.startsWith("--type=") ||
       low.startsWith("--squirrel") ||
       low === "--updated" ||
@@ -661,13 +708,44 @@ function extractPreservedUserArgs(rawCmd, agyBin = "", isArgsOnly = false) {
   return kept;
 }
 
+function readGpuAccelerationPref(prefsPath = path.join(BASE_DIR, "prefs.json")) {
+  try {
+    if (!fs.existsSync(prefsPath)) return true;
+    const raw = fs.readFileSync(prefsPath, "utf8").trim();
+    if (!raw) return true;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.gpuAcceleration === "boolean") {
+      return parsed.gpuAcceleration;
+    }
+  } catch {}
+  return true;
+}
+
+function applyGpuAccelerationArgs(args, gpuEnabled) {
+  const cleaned = (Array.isArray(args) ? args : []).filter((tok) => {
+    const low = String(tok || "").toLowerCase();
+    return low !== "--disable-gpu" && low !== "--disable-gpu-compositing" && low !== "--disable-accelerated-2d-canvas";
+  });
+  const isMacPlatform = typeof IS_MAC === "boolean"
+    ? IS_MAC
+    : (!IS_WIN && typeof process !== "undefined" && process.platform === "darwin");
+  const forceMacSw = typeof process !== "undefined" && process.env && process.env.HAKIMI_MAC_FORCE_DISABLE_GPU === "1";
+  // On macOS 4K/5K Retina, Chromium --disable-gpu drops Electron onto single-threaded CPU SwiftShader;
+  // keep Metal window compositing alive and let html[data-gh-gpu="0"] disable 4K video decode & blur shaders live.
+  if (gpuEnabled === false && (!isMacPlatform || forceMacSw)) {
+    cleaned.push("--disable-gpu");
+  }
+  return cleaned;
+}
+
 function registerCustomUserDataDirFromArgs(args) {
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i] || "");
+    if (a === "--") break;
     let dir = "";
     if (a.toLowerCase().startsWith("--user-data-dir=")) {
       dir = a.slice("--user-data-dir=".length).trim().replace(/^["']|["']$/g, "");
-    } else if (a.toLowerCase() === "--user-data-dir" && i + 1 < args.length) {
+    } else if (a.toLowerCase() === "--user-data-dir" && i + 1 < args.length && !args[i + 1].startsWith("-")) {
       dir = String(args[i + 1] || "").trim().replace(/^["']|["']$/g, "");
     }
     if (dir && !AGY_DATA_DIRS.includes(dir)) {
@@ -833,11 +911,12 @@ function isTcpEndpointAlive(host, port, timeoutMs = 180) {
 function extractProxyFlagFromArgs(args) {
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i] || "");
+    if (a === "--") break;
     if (a.toLowerCase() === "--no-proxy-server") return { disabled: true, spec: "" };
     if (a.toLowerCase().startsWith("--proxy-server=")) {
       return { disabled: false, spec: a.slice("--proxy-server=".length).trim() };
     }
-    if (a.toLowerCase() === "--proxy-server" && i + 1 < args.length) {
+    if (a.toLowerCase() === "--proxy-server" && i + 1 < args.length && !args[i + 1].startsWith("-")) {
       return { disabled: false, spec: String(args[i + 1] || "").trim() };
     }
   }
@@ -965,7 +1044,7 @@ async function buildLaunchEnvironment(preservedArgs, rescuedMacEnv = {}) {
         env.ALL_PROXY = parsed.allUrl;
         env.all_proxy = parsed.allUrl;
       }
-      log(`Bridged verified ${cand.source} proxy (${parsed.httpsUrl || parsed.allUrl}) for language_server OAuth`);
+      log(`Bridged verified ${cand.source} proxy (${parsed.host}:${parsed.port}) for language_server OAuth`);
       break;
     }
   }
@@ -998,7 +1077,7 @@ async function launchAgyWithCdp(agyBin, args, launchEnv) {
         openEnvArgs.push("--env", `${k}=${val}`);
       }
     }
-    log(`Launching via LaunchServices: /usr/bin/open -n -a "${appBundle}" (netEnvVars=${openEnvArgs.length / 2}) --args ${args.join(" ")}`);
+    log(`Launching via LaunchServices: ${appBundle} (netEnvVars=${openEnvArgs.length / 2}, args=${args.length})`);
     if (openEnvArgs.length > 0) {
       try {
         await execFileAsync("/usr/bin/open", ["-n", "-a", appBundle, ...openEnvArgs, "--args", ...args], {
@@ -1006,7 +1085,7 @@ async function launchAgyWithCdp(agyBin, args, launchEnv) {
           env: launchEnv,
         });
       } catch (e) {
-        log(`open --env fallback (${e?.message || e}); retrying standard open`);
+        log(`open --env fallback (code=${e?.code}); retrying standard open`);
         await execFileAsync("/usr/bin/open", ["-n", "-a", appBundle, "--args", ...args], {
           timeout: 12000,
           env: launchEnv,
@@ -1021,7 +1100,7 @@ async function launchAgyWithCdp(agyBin, args, launchEnv) {
     return;
   }
 
-  log(`Spawning ${agyBin} ${args.join(" ")}`);
+  log(`Spawning ${agyBin} (args=${args.length})`);
   let errFd = null;
   try {
     if (!IS_WIN) errFd = fs.openSync(LOG_FILE, "a");
@@ -1032,15 +1111,20 @@ async function launchAgyWithCdp(agyBin, args, launchEnv) {
     windowsHide: false,
     env: launchEnv,
   });
-  child.unref();
   if (errFd !== null) {
     try { fs.closeSync(errFd); } catch {}
   }
+  await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("spawn", resolve);
+  });
+  child.unref();
   log(`Spawned Antigravity PID=${child.pid}`);
 }
 
 async function main() {
-  const smartMode = process.argv.includes("--smart");
+  const port = companionPort();
+  const smartMode = process.argv.slice(2).includes("--smart");
   log(`Relaunch requested (platform=${process.platform}, node=${process.version}, smart=${smartMode})`);
 
   if (!acquireRelaunchLock()) {
@@ -1062,30 +1146,21 @@ async function main() {
 
     const runningHits = await findRunningAgyPids(agyBin);
     const wasRunning = runningHits.length > 0;
+    // Discover a custom profile before probing. A helper's renderer flags must
+    // never be passed to a new main process.
+    const mainHit = runningHits.find(h => !h.isHelper && h.cmd);
+    let preservedArgs = mainHit ? extractPreservedUserArgs(mainHit.cmd, agyBin, false) : [];
+    registerCustomUserDataDirFromArgs(preservedArgs);
     if (smartMode && wasRunning) {
-      let existing = readDetectedPort();
-      let portAlive = existing ? await isCdpPortAlive(existing.port) : false;
+      let existing = await findLiveCdpPort();
       const anyHasCdpFlag = runningHits.some((h) => h && typeof h === "object" && h.hasCdpFlag);
-      let companionCdpOk = false;
-      if (!portAlive && typeof globalThis.fetch === "function") {
-        try {
-          const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), 1000);
-          const hr = await fetch(`http://127.0.0.1:${Number(process.env.HAKIMI_PORT) || 19829}/health`, { signal: ctrl.signal });
-          clearTimeout(t);
-          if (hr.ok) {
-            const hj = await hr.json();
-            companionCdpOk = Boolean(hj?.cdpConnected);
-          }
-        } catch {}
-      }
-      if (!portAlive && !companionCdpOk && anyHasCdpFlag) {
+      const companionCdpOk = !existing && (await probeCompanion(port))?.cdpConnected === true;
+      if (!existing && !companionCdpOk && anyHasCdpFlag) {
         // Give a freshly-booting CDP instance a brief chance to bind before deciding it is broken
         await sleep(1200);
-        existing = readDetectedPort();
-        portAlive = existing ? await isCdpPortAlive(existing.port) : false;
+        existing = await findLiveCdpPort();
       }
-      if (portAlive || companionCdpOk) {
+      if (existing || companionCdpOk) {
         log(
           `Smart launch: Antigravity already running with live CDP (port=${existing?.port || "companion"}, companion=${companionCdpOk}); focusing window.`
         );
@@ -1095,16 +1170,13 @@ async function main() {
     }
 
     // Capture user CLI flags & process network env BEFORE quitting the running Antigravity instance!
-    const mainHit = runningHits.find((h) => h && !h.isHelper && h.cmd) || runningHits.find((h) => h && h.cmd) || null;
-    let preservedArgs = mainHit ? extractPreservedUserArgs(mainHit.cmd, agyBin, false) : [];
     if (preservedArgs.length === 0 && IS_WIN) {
       preservedArgs = await readWindowsShortcutUserArgs();
-    }
-    if (preservedArgs.length > 0) {
       registerCustomUserDataDirFromArgs(preservedArgs);
-      log(`Preserving user CLI flags: ${preservedArgs.join(" ")}`);
     }
     const rescuedMacEnv = IS_MAC ? await captureMacRunningProcessNetEnv(mainHit?.pid || "") : {};
+    // Build launch environment in parallel with quitting so Windows proxy/registry lookup adds 0ms to relaunch blackout
+    const launchEnvPromise = buildLaunchEnvironment(preservedArgs, rescuedMacEnv);
 
     // 1 & 2. Gracefully quit Antigravity before relaunching with CDP flags (skip if not running!)
     if (wasRunning) {
@@ -1120,23 +1192,36 @@ async function main() {
 
     removeStaleDevToolsPortFiles();
 
-    const launchEnv = await buildLaunchEnvironment(preservedArgs, rescuedMacEnv);
+    const launchEnv = await launchEnvPromise;
 
-    // 4. Launch Antigravity with preserved user flags + exact CDP flags (zero shell globbing!)
-    const args = [...preservedArgs, "--remote-debugging-port=0", "--remote-allow-origins=*"];
+    // 4. Launch Antigravity with preserved user flags + loopback-only CDP flags (no wildcard --remote-allow-origins; blocks browser CSWSH!)
+    const gpuAcceleration = readGpuAccelerationPref();
+    log(`GPU acceleration: ${gpuAcceleration ? "ON (native hardware)" : "OFF (--disable-gpu)"}`);
+    const args = applyGpuAccelerationArgs(
+      ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", ...preservedArgs],
+      gpuAcceleration
+    );
     await launchAgyWithCdp(agyBin, args, launchEnv);
 
     // 5. Wait up to 14s for live DevToolsActivePort at 80ms cadence & nudge loop-companion immediately
-    const companionPort = Number(process.env.HAKIMI_PORT) || 19829;
+    const deadline = Date.now() + 14000;
     let retriedOnce = false;
-    for (let i = 0; i < 175; i++) {
-      const found = readDetectedPort();
-      if (found && (await isCdpPortAlive(found.port))) {
+    for (let i = 0; Date.now() < deadline; i++) {
+      const found = await findLiveCdpPort();
+      if (found) {
         log(`SUCCESS: DevToolsActivePort live on port ${found.port} (${found.file})`);
         if (typeof globalThis.fetch === "function") {
           try {
-            await fetch(`http://127.0.0.1:${companionPort}/api/nudge-tick`, { method: "POST" });
+            const res = await fetch(`http://127.0.0.1:${port}/api/nudge-tick`, {
+              method: "POST", redirect: "error", signal: AbortSignal.timeout(1500),
+            });
+            await res.body?.cancel();
           } catch {}
+        }
+        // On Windows, spawning detached from a hidden background watcher leaves Antigravity behind other windows;
+        // bring it to foreground so the boot splash is visible (macOS launchAgyWithCdp already activates via `open -n -a`).
+        if (IS_WIN) {
+          await focusAntigravity(agyBin, 2400);
         }
         return;
       }
@@ -1167,6 +1252,6 @@ async function main() {
 
 main().catch((err) => {
   releaseRelaunchLock();
-  log(`FATAL: ${err?.stack || err}`);
+  log(`FATAL: ${err?.code || err?.message || err}`);
   process.exit(1);
 });
